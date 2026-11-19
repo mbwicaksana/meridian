@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createWalletSnapshots } from "../wallet-snapshots.js";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wallet-snapshot-test-"));
+const file = path.join(dir, "snapshots.json");
+let clock = Date.parse("2026-11-04T00:29:59+07:00"), calls = 0;
+let result = { status: "open_positions" };
+const options = { file, now: () => clock, observe: async () => { calls++; return result; } };
+try {
+  let tick = createWalletSnapshots(options);
+  await tick(); assert.equal(calls, 0);
+  clock += 1000; await tick(); assert.equal(calls, 1);
+  tick = createWalletSnapshots(options); await tick(); assert.equal(calls, 1);
+  clock += 600000; result = { status: "ready", wallet: "a", lamports: 1000000000 }; await tick();
+  let rows = JSON.parse(fs.readFileSync(file)).days;
+  assert.equal(rows[0].delta_lamports, null); assert.equal(rows[0].status, "captured");
+  await tick(); assert.equal(calls, 2);
+  clock = Date.parse("2026-11-05T00:30:00+07:00");
+  result.lamports = 1200000000; await tick();
+  rows = JSON.parse(fs.readFileSync(file)).days;
+  assert.equal(rows[1].delta_lamports, 200000000); assert.equal(rows[1].delta_pct, 20);
+  clock = Date.parse("2026-11-07T00:30:00+07:00"); result.wallet = "b"; await tick();
+  rows = JSON.parse(fs.readFileSync(file)).days;
+  assert.equal(rows.length, 3); assert.equal(rows[2].delta_lamports, null);
+  clock = Date.parse("2026-11-08T00:30:00+07:00"); result = { status: "ready", wallet: "b", lamports: NaN }; await tick();
+  assert.equal(JSON.parse(fs.readFileSync(file)).days[3].status, "unavailable");
+  console.log("Wallet snapshots: schedule, retry persistence, baseline, delta, gaps, wallet identity and invalid balance passed");
+} finally { fs.rmSync(dir, { recursive: true, force: true }); }

@@ -1,0 +1,19 @@
+[Unit]
+Description=Meridian autonomous DLMM agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/bayu/meridian
+Environment=NODE_OPTIONS=--no-network-family-autoselection
+ExecStart=/home/bayu/.hermes/node/bin/node /home/bayu/meridian/index.js
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=45
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

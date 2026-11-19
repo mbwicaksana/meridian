@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+import { broadcastAndConfirmDeployTransaction } from "../deploy-transaction-reliability.js";
+import { enforceDeployReportOutcome } from "../deploy-report.js";
+const rejected = () => ({ sendRawTransaction: async () => { throw new Error("Transaction simulation failed: Blockhash not found"); } });
+const options = { rawTransaction: Buffer.from([]), signature: "test", blockhash: "block", lastValidBlockHeight: 10 };
+await assert.rejects(broadcastAndConfirmDeployTransaction({ ...options, connections: [rejected(), rejected()] }), e => e.definitePreflightRejection === true);
+await assert.rejects(broadcastAndConfirmDeployTransaction({ ...options, connections: [rejected(), { sendRawTransaction: async () => { throw new Error("network timeout"); } }] }), e => e.definitePreflightRejection !== true);
+const pending = enforceDeployReportOutcome("🚀 DEPLOYED\nTEST", false, { ambiguous: true });
+assert.ok(pending.includes("DEPLOY PENDING"));
+assert.ok(!pending.includes("🚀 DEPLOYED"));
+assert.ok(enforceDeployReportOutcome("🚀 DEPLOYED", false, {}).includes("NO DEPLOY"));
+assert.equal(enforceDeployReportOutcome("🚀 DEPLOYED", true, {}), "🚀 DEPLOYED");
+console.log("Preflight classification and deterministic notification tests passed");

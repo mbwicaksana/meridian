@@ -1,0 +1,25 @@
+[Unit]
+Description=Meridian operations dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/bayu/meridian/dashboard/server
+Environment=DASHBOARD_HOST=100.106.76.108
+Environment=DASHBOARD_PORT=3101
+Environment=MERIDIAN_ROOT=/home/bayu/meridian
+Environment=MERIDIAN_LIFECYCLE_ENABLED=true
+Environment=MERIDIAN_SYSTEMD_UNIT=meridian.service
+Environment=MERIDIAN_SYSTEMD_USER=true
+ExecStart=/home/bayu/.hermes/node/bin/node /home/bayu/meridian/dashboard/server/dist/src/index.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/home/bayu/meridian
+ReadWritePaths=/home/bayu/meridian/dashboard/server/data
+
+[Install]
+WantedBy=default.target

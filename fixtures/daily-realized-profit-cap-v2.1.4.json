@@ -1,0 +1,29 @@
+{
+  "schema_version": 2,
+  "description": "Complete source-locked manifest of the reviewed -50/-50 era close ledger and successful observed deployment stream.",
+  "era": { "start_utc": "2026-07-17T17:00:00.000Z", "end_utc_exclusive": "2026-07-24T07:17:18.000Z", "timezone": "Asia/Jakarta" },
+  "policy": { "cap_cents": 3000 },
+  "provenance": {
+    "prd": { "file": "../prds/meridian-v2.1.4-daily-realized-profit-cap-plan.md", "lines": "44-97,690-732" },
+    "lessons": { "file": "../lessons.json", "observed_file_sha256": "4a47cdce7ce8bdc50430ddfc89e155be5e549ffd99a1cd6bb290fa5ac9a0e135", "era_projection_sha256": "380dd33e10ccf53c2bb1a726c9af7deabe65d9cdeb315e457b653cd0fcc7df82", "performance_index_start": 2222, "performance_index_end": 2404, "expected_count": 183 },
+    "action_sources": [
+      { "file": "../logs/actions-2026-07-17.jsonl", "sha256": "55cbd74cb90645b06783c9ca51680152733cdd90e247bfa69af23d47664be22f", "successful_deploy_lines": [] },
+      { "file": "../logs/actions-2026-07-18.jsonl", "sha256": "3adb028bbe163e78b652654a865c6649a9fdbe051f585166cb54444f3b222452", "successful_deploy_lines": [10, 15, 21, 31, 34, 38, 40, 42, 43, 45, 51, 54, 58, 59, 64, 66, 68, 70, 72, 77] },
+      { "file": "../logs/actions-2026-07-19.jsonl", "sha256": "8ab718dd258f0ff04cd83487b1dc96abeb8e60b6bcdfdf8ae66a7bded4137aa2", "successful_deploy_lines": [34, 38, 43, 51, 59, 62, 66, 67, 68, 71, 72, 75, 77, 85, 88, 90, 92, 93, 98, 104, 106, 111, 116, 117, 120, 125, 126, 128, 134, 136, 137] },
+      { "file": "../logs/actions-2026-07-20.jsonl", "sha256": "3670951da214906782744d4b06e4f7afc2ff7b84ac2fc3896d9877ff7b155de6", "successful_deploy_lines": [2, 5, 8, 12, 15, 16, 26, 30, 34, 35, 39, 58, 60, 62, 63, 67, 69, 71, 74, 76, 81, 82, 84, 91, 93, 99, 101, 103, 110, 115] },
+      { "file": "../logs/actions-2026-07-21.jsonl", "sha256": "663d2028d573e7ca95e73f024379c69499484398fa43fcb3a7351e8b346989c8", "successful_deploy_lines": [5, 6, 8, 10, 11, 13, 18, 21, 24, 26, 28, 29, 31, 34, 37, 38, 39, 45, 50, 52, 61, 62, 68, 69, 71, 93, 95, 101, 103, 104, 106, 112, 118, 132, 137, 139] },
+      { "file": "../logs/actions-2026-07-22.jsonl", "sha256": "9160370ab2d25e4526f2d5d91608c1666e0941140d968394956f12dbbf0d15e8", "successful_deploy_lines": [4, 9, 10, 14, 15, 22, 24, 31, 33, 36, 37, 43, 49, 63, 67, 68, 69, 71, 87, 96, 98, 105, 106, 107, 109, 117, 118, 120, 122, 124, 130, 131, 132, 134, 140, 142, 144, 148, 150, 152] },
+      { "file": "../logs/actions-2026-07-23.jsonl", "sha256": "56b507b503f948a51b41ab327a74fe7ac2fe01895de2cdb9eb0716236ad5d114", "successful_deploy_lines": [7, 8, 9, 19, 21, 27, 148, 154, 161, 172, 174, 177, 185, 187, 194, 196, 198, 205] },
+      { "file": "../logs/actions-2026-07-24.jsonl", "sha256": "5149997dfb87bfcb1c87b5a28b67b95d8a167b1da830afdb6fe0ae627ec3396c", "successful_deploy_lines": [2, 7, 9, 11, 14, 21, 22, 28, 34] }
+    ],
+    "selection": {
+      "closes": "Every lessons.json.performance record with recorded_at in the half-open era interval; the complete contiguous source index range is frozen above.",
+      "deployments": "Every action row in the half-open era interval with tool deploy_position, top-level success true, nested result.success true, and result not marked dry-run; every one-based source line is frozen above."
+    }
+  },
+  "expected_stream_counts": {
+    "closes": 183,
+    "deployments": 184,
+    "deployments_by_jakarta_day": { "2026-07-18": 14, "2026-07-19": 25, "2026-07-20": 32, "2026-07-21": 42, "2026-07-22": 23, "2026-07-23": 35, "2026-07-24": 13 }
+  }
+}

@@ -1,0 +1,16 @@
+[Unit]
+Description=Bayu shared PM2 process manager
+After=network.target
+
+[Service]
+Type=forking
+Environment=PM2_HOME=/home/bayu/.pm2
+Environment=PATH=/home/bayu/.hermes/node/bin:/home/bayu/.local/bin:/usr/bin:/bin
+PIDFile=/home/bayu/.pm2/pm2.pid
+ExecStart=/home/bayu/.local/bin/pm2 resurrect
+ExecStop=/home/bayu/.local/bin/pm2 kill
+Restart=on-failure
+TimeoutStopSec=180
+
+[Install]
+WantedBy=default.target

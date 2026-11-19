@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import { entryQualityRejection, stopLossCooldownReason } from "../entry-tightening.js";
+const config = { minPoolVolume: 500, minOrganic: 60 };
+assert.equal(entryQualityRejection({ volume: 500, organic: 60 }, config), null);
+assert.match(entryQualityRejection({ volume: 499, organic: 90 }, config), /pool volume/);
+assert.match(entryQualityRejection({ volume: 500, organic: 59 }, config), /organic/);
+assert.match(entryQualityRejection({ volume: null, organic: 90 }, config), /unavailable/);
+const now = Date.now();
+const trades = [{ base_mint: "token", pool: "other", outcome_code: "STOP_LOSS", recorded_at: new Date(now - 3599999).toISOString() }];
+assert.match(stopLossCooldownReason("token", 60, trades, now), /cooldown/);
+assert.equal(stopLossCooldownReason("token", 60, trades, now + 1), null);
+assert.equal(stopLossCooldownReason("different", 60, trades, now), null);
+assert.equal(stopLossCooldownReason("token", 60, [{ ...trades[0], outcome_code: "UNKNOWN" }], now), null);
+console.log("Entry quality boundaries and token-scoped SL cooldown passed");

@@ -1,0 +1,92 @@
+# Meridian Dashboard
+
+Local-first operations dashboard for Meridian. It indexes immutable trade history into SQLite, reads redacted runtime ledgers, streams the current agent log over SSE, and provides allowlisted PM2 status and lifecycle control.
+
+## Stack
+
+- React 19, TypeScript, Vite
+- TanStack Query, Router, and Table
+- Apache ECharts
+- Fastify and `better-sqlite3`
+- Server-Sent Events for one-way live logs
+- PM2 as the agent's runtime and lifecycle authority
+
+The production agent is the fixed PM2 application `meridian`. Dashboard lifecycle
+controls and runtime status use that application as their sole authority.
+Do not start a second Meridian process through tmux, npm, cron, or another supervisor.
+
+The visual system follows `../DESIGN.md`: warm cream canvas, coral controls, serif headings, compact sans-serif operational copy, and dark code surfaces.
+
+## Safety Boundary
+
+- The server binds to `127.0.0.1` by default.
+- Lifecycle controls are disabled by default.
+- When controls are explicitly enabled, only `start`, `stop`, and `restart` are
+  accepted, and only for the fixed PM2 application `meridian`.
+- Unknown or unavailable PM2 status disables all lifecycle controls.
+- No endpoint accepts shell commands, tmux keys, paths, or process names from browser input.
+- Configuration and logs pass through a recursive secret redaction layer.
+- The dashboard process does not require `WALLET_PRIVATE_KEY` or Meridian API credentials.
+- The current positions endpoint reflects persisted state. It does not claim to be an authoritative on-chain scan.
+- Remote access should use an SSH tunnel or authenticated Tailscale/reverse-proxy boundary. Do not expose port `3101` publicly.
+
+## Development
+
+```bash
+cd /home/bayu/meridian/dashboard
+npm install
+npm run dev:server
+npm run dev:client
+```
+
+Open `http://127.0.0.1:5173`. Vite proxies `/api` to `http://127.0.0.1:3101`.
+
+## Production Build
+
+```bash
+cd /home/bayu/meridian/dashboard
+npm install
+npm run test
+npm run typecheck
+npm run build
+npm start
+```
+
+The Fastify server serves `client/dist` and the API from the configured dashboard host. This installation binds to the host's Tailscale IPv4 at `http://100.106.76.108:3101` so it is reachable from tailnet devices without listening on LAN or public interfaces.
+
+When MagicDNS is available, `http://think:3101` or `http://think.tailc50d67.ts.net:3101` can also be used. Direct Tailscale-IP access is the most deterministic fallback.
+
+## Lifecycle Ownership
+
+Lifecycle controls are safe only while PM2 is the sole Meridian process owner.
+The repository's `ecosystem.config.cjs` defines `meridian` and the separate
+`meridian-dashboard` application. The dashboard helper verifies the agent's
+registration and targets only `meridian`, never the dashboard or other PM2 apps.
+Set `MERIDIAN_LIFECYCLE_ENABLED=true` only after that ownership is established;
+`MERIDIAN_PM2_BIN` selects the absolute PM2 executable path on the server.
+
+Start is available for missing, stopped, or errored registrations. Stop remains
+available during restart backoff, so an operator can cancel recovery even when
+there is no running PID. Restart is available for a managed online, launching,
+restarting, or errored agent. Mutations are serialized; conflicting requests
+return `409`. Status and overview report PM2 state, not tmux session presence.
+
+An intentional Stop remains stopped in the current PM2 daemon until explicitly
+started; PM2 autorestart does not undo it. The dashboard never runs `pm2 save`.
+To persist an intended process state across reboot/resurrection, an operator must
+review the entire shared PM2 process list and explicitly run `pm2 save`. Until
+then, resurrection uses the previously saved state and may start a stopped agent.
+
+The PM2 boot service is shared with other applications: it restores the saved
+PM2 process list, not just Meridian. Do not stop or disable that shared service
+to stop the agent. The dashboard does not manage boot services, and the legacy
+per-agent systemd templates must not be enabled alongside PM2 ownership.
+
+## Data Coverage
+
+- `trade-history/index.json` supplies the indexed trade ledger.
+- Individual records supply deploy snapshots, close triggers, and final settlement evidence.
+- Legacy trades may have `snapshot_status=unavailable_legacy`; the UI exposes snapshot coverage explicitly.
+- Screening currently exposes durable screener decisions. Meridian does not yet persist every rejected candidate as a normalized event.
+- Error history is derived from structured daily agent log lines.
+- Live CLI is a redacted log stream, not a tmux terminal, raw scrollback, or an interactive shell.
