@@ -5,6 +5,7 @@ import { atomicWriteJson, atomicWriteJsonExclusive, atomicWriteText } from "./ut
 import { cloneFilterSnapshot, normalizeOutcomeCode } from "./filter-snapshot.js";
 
 const POLICY_EVIDENCE_FIELDS = Object.freeze([
+  "young_token_risk_sizing",
   "token_created_at", "token_age_hours_at_deploy", "token_age_source", "token_age_observed_at",
   "age_sizing_authorized_at", "exposure_classification", "confirmed_exposure_count_before",
   "age_sizing_policy_id", "age_sizing_multiplier", "canonical_amount_sol", "raw_adjusted_amount_sol",

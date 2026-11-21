@@ -68,7 +68,7 @@ import { evaluateScreeningBlackout, toScreeningBlackoutBlock } from "../screenin
 import { getPoolMemory, isBaseMintOnCooldown, isPoolOnCooldown, load as loadPoolMemory } from "../pool-memory.js";
 import { normalizeMint, getWalletBalances } from "./wallet.js";
 import { appendDecision } from "../decision-log.js";
-import { consumeStagedFilterSnapshot } from "../signal-tracker.js";
+import { consumeStagedFilterSnapshot, peekStagedFilterSnapshot } from "../signal-tracker.js";
 import { cloneFilterSnapshot, signalSnapshotFromFilter } from "../filter-snapshot.js";
 import { buildPosition, computePositions } from "./pnl.js";
 import { getPoolDetail } from "./screening.js";
@@ -2746,7 +2746,10 @@ async function deployPositionUnlocked({
   const sizingDecisionId = crypto.createHash("sha256")
     .update(`${walletAddress}:${baseMint}:${pool_address}:${authorizedAt}`)
     .digest("hex");
+  const entrySnapshot = cloneFilterSnapshot(peekStagedFilterSnapshot(pool_address));
+  const riskOptions = { youngRiskConfig: config.youngTokenRiskSizing, youngRiskObserved: entrySnapshot?.pool === pool_address && entrySnapshot?.base_mint === baseMint ? entrySnapshot.observed : {} };
   let policy = recomputeFinalBaseMintAgePolicy(sizing, {
+    ...riskOptions,
     activeWallet: walletAddress,
     baseMint,
     confirmedExposureCount: exposure.confirmed_exposure_count,
@@ -2759,6 +2762,7 @@ async function deployPositionUnlocked({
     minDeployTokenAgeHours: sizingConfig.minDeployTokenAgeHours,
     ageAwareSizingEnabled: sizingConfig.activePositionTierSizingEnabled,
   }).policy;
+  if (policy.young_token_risk_sizing) log('deploy_policy', JSON.stringify({sizingDecisionId, pool_address, ...policy.young_token_risk_sizing, block_code:policy.block_code}));
   if (policy.status === "blocked") {
     log("deploy_policy", JSON.stringify(buildBaseMintExposureTelemetry("BASE_MINT_EXPOSURE_BLOCKED", {
       ...policy, sizing_decision_id: sizingDecisionId, caller: "deployPosition", pool_address, confirmed_exposure_count_before: policy.confirmed_exposure_count,
@@ -3065,6 +3069,7 @@ async function deployPositionUnlocked({
       confirmed_exposure_count_before: policy.confirmed_exposure_count,
       age_sizing_policy_id: policy.policy_id,
       age_sizing_multiplier: policy.multiplier,
+      young_token_risk_sizing: policy.young_token_risk_sizing ?? null,
       canonical_amount_sol: policy.canonical_amount_sol,
       raw_adjusted_amount_sol: policy.raw_adjusted_amount_sol,
       desired_adjusted_amount_sol: policy.desired_adjusted_amount_sol,
@@ -3105,6 +3110,7 @@ async function deployPositionUnlocked({
     }
     const currentExposure = classifyBaseMintExposure({ wallet: walletAddress, baseMint });
     const recomputed = recomputeFinalBaseMintAgePolicy(sizing, {
+      ...riskOptions,
       activeWallet: walletAddress,
       baseMint,
       confirmedExposureCount: currentExposure.confirmed_exposure_count,

@@ -321,8 +321,21 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
   };
 }
 
+export function applyYoungTokenRisk(policy, cfg, observed = {}) {
+  if (!cfg?.enabled || policy.status === 'blocked') return policy;
+  if (![cfg.marketCapUsdBelow, cfg.tokenAgeHoursBelow, cfg.sizeMultiplier].every(n => Number.isFinite(n) && n > 0) || cfg.sizeMultiplier > 1 || !Number.isFinite(cfg.gmgnBotDegenPctAbove) || cfg.gmgnBotDegenPctAbove < 0 || cfg.gmgnBotDegenPctAbove > 100) return {...policy, status:'blocked', block_code:'invalid_young_token_risk_config'};
+  const {market_cap = null, token_age_hours = null, gmgn_bot_degen_pct = null} = observed;
+  const complete = [market_cap, token_age_hours, gmgn_bot_degen_pct].every(n => Number.isFinite(n) && n >= 0) && market_cap > 0 && gmgn_bot_degen_pct <= 100;
+  const match = complete && market_cap < cfg.marketCapUsdBelow && token_age_hours < cfg.tokenAgeHoursBelow && gmgn_bot_degen_pct > cfg.gmgnBotDegenPctAbove;
+  const cents = match ? Math.floor(policy.adjusted_amount_cents * cfg.sizeMultiplier) : policy.adjusted_amount_cents;
+  const audit = {market_cap, token_age_hours, gmgn_bot_degen_pct, reason: !complete ? 'missing_data' : match ? 'matched' : 'not_matched', before_sol:policy.adjusted_amount_sol, final_sol:cents/100};
+  if (!match) return {...policy, young_token_risk_sizing:audit};
+  return {...policy, young_token_risk_sizing:audit, adjusted_amount_cents:cents, adjusted_amount_sol:cents/100, adjusted_amount_lamports:cents*LAMPORTS_PER_CENT,
+    ...(cents <= 0 || cents/100 < policy.minimum_deploy_sol ? {status:'blocked', block_code:'young_token_risk_below_minimum'} : {})};
+}
+
 export function recomputeFinalBaseMintAgePolicy(canonicalSizing, options = {}, previousPolicy = null) {
-  const policy = applyBaseMintAgeAwareSizing(canonicalSizing, options);
+  const policy = applyYoungTokenRisk(applyBaseMintAgeAwareSizing(canonicalSizing, options), options.youngRiskConfig, options.youngRiskObserved);
   const changed = previousPolicy != null && [
     "exposure_classification", "confirmed_exposure_count", "age_tier", "multiplier_numerator",
     "adjusted_amount_lamports", "block_code",

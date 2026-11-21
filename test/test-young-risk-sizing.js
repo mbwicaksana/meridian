@@ -1,0 +1,11 @@
+import assert from 'node:assert/strict';
+import {applyYoungTokenRisk} from '../deploy-sizing.js';
+const cfg = {enabled:true, marketCapUsdBelow:500000, tokenAgeHoursBelow:8, gmgnBotDegenPctAbove:45, sizeMultiplier:0.5};
+const observed = {market_cap:499999, token_age_hours:7.9, gmgn_bot_degen_pct:46};
+const calc = (cents, fields={}) => applyYoungTokenRisk({adjusted_amount_cents:cents, adjusted_amount_sol:cents/100, minimum_deploy_sol:0.3}, cfg, {...observed,...fields});
+assert.equal(calc(401).adjusted_amount_lamports, 2000000000);
+assert.equal(calc(800).adjusted_amount_sol,4);
+assert.equal(calc(59).block_code,'young_token_risk_below_minimum');
+assert.equal(calc(60).adjusted_amount_sol,0.3);
+for (const boundary of [{market_cap:500000},{token_age_hours:8},{gmgn_bot_degen_pct:45}]) assert.equal(calc(400,boundary).adjusted_amount_sol,4);
+assert.equal(calc(400,{token_age_hours:null}).young_token_risk_sizing.reason,'missing_data');
