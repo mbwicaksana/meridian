@@ -6,6 +6,7 @@ import { config } from "../config.js";
 import { log } from "../logger.js";
 import { fetchChartIndicatorsForMint } from "./chart-indicators.js";
 import { indicatorFailureReason } from "../indicator-evidence.js";
+import { fromClosedCandles } from '../fallback-indicators.js';
 import { normalizeGmgnTokenAgeEvidence } from "../deploy-sizing.js";
 import { createGmgnAdmission, parseGmgnCooldown } from "../gmgn-admission.js";
 
@@ -22,6 +23,7 @@ const TOKEN_INFO_CACHE_MS = 5 * 60 * 1000; // 5 minutes
 const GMGN_REQUEST_TIMEOUT_MS = 30_000;
 const RETRYABLE_GMGN_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 const GMGN_WEIGHTS = Object.freeze({
+  '/v1/market/token_kline': 2,
   "/v1/market/rank": 1,
   "/v1/token/info": 1,
   "/v1/market/token_top_holders": 5,
@@ -1150,9 +1152,39 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
 // Token dumps down through bins (fees collected) then bounces back up (more fees).
 // Need: (1) token not already at bottom — needs room to dump into range,
 //        (2) overall bullish trend — guarantees the bounce back.
-async function checkBounceSetup(mint, context = {}) {
+async function checkBounceSetup(mint, context = {}, entry) {
   const interval = String(config.gmgn.indicatorInterval || "15_MINUTE").trim().toUpperCase();
-  const payload = await contextRead(signal => fetchChartIndicatorsForMint(mint, { ...context, interval, signal }), context);
+  let payload, source='meridian', reason=null;
+  try { payload=await contextRead(signal => fetchChartIndicatorsForMint(mint, { ...context, interval, signal }), context); }
+  catch(error) {
+    if(isGmgnDeferred(error)||interval!=='15_MINUTE'||!entry) throw error;
+    reason=indicatorFailureReason(error);
+    const end=Math.floor(Date.now()/900000)*900, length=config.indicators.rsiLength??2;
+    try {
+      entry.selectedPool=await pickBestPool(entry.topPools,context);
+      const pool=entry.selectedPool.pool;
+      const addr=pool?.address||pool?.pool_address;
+      if(!addr) throw Error('missing pool');
+      const body=await contextRead(async signal=>{
+        const res=await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(addr)}/ohlcv/minute?aggregate=15&currency=token&token=base&limit=298`,{signal:AbortSignal.any([signal,AbortSignal.timeout(8000)])});
+        if(!res.ok) throw Error(`Gecko HTTP ${res.status}`);
+        return res.json();
+      },context);
+      if(body.meta?.base?.address!==mint || body.meta?.quote?.address!=='So11111111111111111111111111111111111111112') throw Error('Gecko pair mismatch');
+      source='gecko';payload=fromClosedCandles(body.data.attributes.ohlcv_list,end,length);
+    } catch(e) {
+      if(isGmgnDeferred(e)) throw e;
+      reason+=`; Gecko: ${safeFilteredReason(e.message)}`;
+      source='gmgn';
+      try {
+        const raw=await gmgnFetch('/v1/market/token_kline',{...context,params:{chain:'sol',address:mint,resolution:'15m',from:end-298*900,to:end}});
+        const rows=unwrapList(raw,['list'],true).map(x=>[Number(x.time)>1e12?Number(x.time)/1000:Number(x.time),x.open,x.high,x.low,x.close]);
+        payload=fromClosedCandles(rows,end,length);
+      } catch(last) {
+        log('gmgn',JSON.stringify({mint,source,reason,lastCandle:null,count:null,decision:'defer',error:safeFilteredReason(last.message)}));throw last;
+      }
+    }
+  }
   const latest = payload?.latest || {};
   const st = latest?.supertrend || {};
   const stValue = Number(st.value) || 0;
@@ -1203,6 +1235,7 @@ async function checkBounceSetup(mint, context = {}) {
   if (rules.requireBbPosition != null && bbPosition !== rules.requireBbPosition)
     reasons.push(`BB position ${bbPosition} != required ${rules.requireBbPosition}`);
 
+  log('gmgn',JSON.stringify({mint,source,reason,lastCandle:latest.candle?.time,count:payload.candles?.length,decision:reasons.length?'reject':'pass'}));
   return {
     passed: reasons.length === 0,
     reasons,
@@ -1402,7 +1435,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
       const mint = entry.token.address;
       let indicatorCheck;
       try {
-        indicatorCheck = await checkBounceSetup(mint, context);
+        indicatorCheck = await checkBounceSetup(mint, context, entry);
       } catch (error) {
         if (isGmgnDeferred(error)) throw error;
         const reason = indicatorFailureReason(error);
@@ -1428,14 +1461,14 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
   coverage.stage = 5;
   coverage.pending = s4.map(entry => entry.token);
   publish();
-  for (const { token, info, infoCheck, holdersCheck, topPools, indicatorSignal, indicatorStatus } of s4) {
+  for (const { token, info, infoCheck, holdersCheck, topPools, selectedPool, indicatorSignal, indicatorStatus } of s4) {
     if (pools.length >= limit) break;
     coverage.pending = s4.slice(s4.findIndex(entry => entry.token === token)).map(entry => entry.token);
     coverage.partial = { s5: pools.length };
     publish();
     const mint = token.address;
     try {
-      const { pool, detail: poolDetail } = await pickBestPool(topPools, context);
+      const { pool, detail: poolDetail } = selectedPool ?? await pickBestPool(topPools, context);
       if (!pool) {
         addFiltered(filtered, 5, token.symbol || mint, "pool selection failed", mint);
         continue;
