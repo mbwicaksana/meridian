@@ -18,11 +18,9 @@ export const navigation = [
   { label: "Post-close Analysis", to: "/post-close", hint: "Historical bin movement after exit" },
   { label: "Performance", to: "/performance", hint: "Cumulative P&L curve and win rate" },
   { label: "Wallet Calendar", to: "/wallet-calendar", hint: "Daily zero-position SOL balance" },
-  { label: "Screening & config", to: "/screening", hint: "Candidate decisions and active thresholds" },
+  { label: "Position Journey", to: "/jupiter", hint: "Jupiter snapshots from deployment to close" },
   { label: "Live CLI", to: "/cli", hint: "Real-time agent log stream" },
   { label: "Error history", to: "/errors", hint: "Failures and recovery evidence" },
-  { label: "Decisions & actions", to: "/decisions", hint: "Deploy, skip, close, claim rationale" },
-  { label: "Automation", to: "/automation", hint: "Scheduler and smart-wallet refresh settings" },
 ] as const;
 
 function Mark() {
@@ -259,6 +257,7 @@ export function DataTable({ rows, columns, onRowClick, empty, headerHints, capti
 
 export function Chart({ option, ariaLabel }: { option: EChartsOption; ariaLabel: string }) {
   const element = useRef<HTMLDivElement>(null);
+  const instance=useRef<ReturnType<typeof echarts.init> | null>(null);
   const [theme, setTheme] = useState(document.documentElement.dataset.theme ?? "light");
   useEffect(() => {
     const update = (event: Event) => setTheme((event as CustomEvent<string>).detail);
@@ -269,11 +268,12 @@ export function Chart({ option, ariaLabel }: { option: EChartsOption; ariaLabel:
     if (!element.current) return;
     const dark = theme === "dark";
     const chart = echarts.init(element.current, dark ? "dark" : undefined);
-    chart.setOption({ ...option, textStyle: { color: dark ? "#cfc8be" : "#3d3d3a" }, backgroundColor: "transparent" });
+    instance.current=chart;
     const observer = new ResizeObserver(() => chart.resize());
     observer.observe(element.current);
-    return () => { observer.disconnect(); chart.dispose(); };
-  }, [option, theme]);
+    return () => { observer.disconnect(); chart.dispose(); instance.current=null; };
+  }, [theme]);
+  useEffect(()=>{instance.current?.setOption({...option,textStyle:{color:theme==='dark'?'#cfc8be':'#3d3d3a'},backgroundColor:'transparent'}, {replaceMerge:['series']});},[option,theme]);
   return <div ref={element} className="chart" role="img" aria-label={ariaLabel} />;
 }
 

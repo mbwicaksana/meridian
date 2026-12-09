@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import path from 'node:path';
+import { jupiterJourney } from './jupiter-journey.js';
 import { postClose } from "./post-close.js";
 import { walletFlows } from "./wallet-flows.js";
 import { createHeliusUsage, heliusCredentials } from "./helius.js";
@@ -60,6 +62,17 @@ export function buildApp(options: BuildOptions): FastifyInstance {
   });
 
   app.get("/health", async () => ({ ok: true }));
+  const journeys = jupiterJourney(config.meridianRoot,path.dirname(config.databasePath));
+  let sampler: NodeJS.Timeout;
+  app.addHook('onListen', async () => {
+    const run = () => journeys.tick().catch(err=>app.log.error(err,'Jupiter recorder'));
+    sampler=setInterval(run,5000); sampler.unref(); void run();
+  });
+  app.addHook('onClose',async()=>{clearInterval(sampler); await journeys.stop();});
+  app.get('/api/jupiter-journeys',async()=>journeys.list());
+  app.get<{Querystring:{search?:string;status?:string;offset?:number}}>('/api/jupiter-journeys/page',async ({query})=>journeys.page(String(query.search??'').slice(0,200),enumValue(query.status,['All','Open','Closed'] as const,'All'),integer(query.offset,0,0,Number.MAX_SAFE_INTEGER)));
+  app.get<{Params:{id:string};Querystring:{after?:number}}>('/api/jupiter-journeys/:id',async req=>journeys.detail(integer(req.params.id,0,1,Number.MAX_SAFE_INTEGER),integer(req.query.after,0,0,Number.MAX_SAFE_INTEGER)));
+  app.get<{Params:{id:string;at:string}}>('/api/jupiter-journeys/:id/samples/:at',async req=>journeys.snapshot(integer(req.params.id,0,1,Number.MAX_SAFE_INTEGER),integer(req.params.at,0,1,Number.MAX_SAFE_INTEGER)));
   const replays = postClose(config.meridianRoot);
   app.get("/api/post-close", async () => replays.list());
   app.get("/api/post-close-fetch", async () => replays.progress());
