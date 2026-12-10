@@ -18,6 +18,16 @@ const {
 
 test.afterEach(() => resetRpcConnectionsForTests());
 
+test('wallet reads pass only the commitment to the legacy web3 method', async () => {
+  const owner = new PublicKey('11111111111111111111111111111111');
+  const received = [];
+  const connection = { getParsedTokenAccountsByOwner: async (_owner, _filter, commitment) => received.push(commitment) };
+  for (const options of [undefined, {}, 'confirmed', { commitment: 'finalized' }]) {
+    await getParsedTokenAccountsByOwnerScalable(connection, owner, { programId: owner }, options);
+  }
+  assert.deepEqual(received, [undefined, undefined, 'confirmed', 'finalized']);
+});
+
 test("Helius prefers V2, preserves slice and never returns partial pages", async () => {
   let legacy = 0, pages = 0;
   const connection = {

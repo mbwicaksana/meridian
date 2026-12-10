@@ -165,15 +165,16 @@ function decodeParsedTokenAccount(entry) {
 }
 
 export async function getParsedTokenAccountsByOwnerScalable(connection, owner, filter, config = {}) {
+  const options = typeof config === 'string' ? { commitment: config } : config;
   try {
-    return await connection.getParsedTokenAccountsByOwner(owner, filter, config);
+    return await connection.getParsedTokenAccountsByOwner(owner, filter, options?.commitment);
   } catch (error) {
     if (!isAccountIndexOverloadError(error)) throw error;
     try {
       const { accounts, context } = await paginatedV2(connection, "getTokenAccountsByOwnerV2", [
         owner.toString(),
         Object.fromEntries(Object.entries(filter || {}).map(([key, value]) => [key, value?.toString?.() ?? value])),
-        { ...config, encoding: "jsonParsed" },
+        { ...options, encoding: "jsonParsed" },
       ], error);
       return { context: context || { slot: 0 }, value: accounts.map(decodeParsedTokenAccount) };
     } catch {
