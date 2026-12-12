@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { flipShadow } from './flip-shadow.js';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -10,6 +11,24 @@ interface Position {
 
 export function jupiterJourney(root: string, directory: string) {
   const db = new Database(path.join(directory, 'jupiter-journey.sqlite'));
+  const simulate=flipShadow(root);
+  db.exec('CREATE TABLE IF NOT EXISTS shadow_results(journey INTEGER PRIMARY KEY,result TEXT,final INTEGER)');
+  const saveShadow=db.prepare('INSERT OR REPLACE INTO shadow_results VALUES(?,?,?)');
+  let syncing=false;
+  async function syncShadow(){
+    if(syncing||stopped)return;
+    syncing=true;
+    try {
+      const rows=db.prepare(`SELECT j.id,position,deployed,closed,triggered,outcome FROM journeys j LEFT JOIN shadow_results s ON s.journey=j.id WHERE coalesce(s.final,0)=0 ORDER BY closed IS NULL DESC,deployed DESC`).all() as {id:number;position:string;deployed:string;closed:string|null;triggered:string|null;outcome:string|null}[];
+      for(const r of rows){
+        if(stopped)return;
+        try {
+          const result=await simulate(r.position,r.deployed,r.closed,r.triggered);
+          if(result)saveShadow.run(r.id,JSON.stringify(result),Number(!!r.outcome&&!!result.last));
+        } catch(e){console.warn('Shadow replay will retry',r.id,(e as NodeJS.ErrnoException).code??'invalid input');}
+      }
+    }finally{syncing=false;}
+  }
   db.pragma('journal_mode = WAL');
   db.exec(`CREATE TABLE IF NOT EXISTS journeys(id INTEGER PRIMARY KEY, position TEXT, deployed TEXT, mint TEXT, pair TEXT, screening TEXT, closed TEXT, reason TEXT, UNIQUE(position,deployed));
     CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, journey INTEGER, at INTEGER, pnl REAL, pnl_at INTEGER, error TEXT, asset TEXT);
@@ -88,6 +107,7 @@ export function jupiterJourney(root: string, directory: string) {
   }
   return {
     tick,
+    syncShadow,
     list: () => db.prepare('SELECT id,pair,position,mint,deployed,closed,reason FROM journeys ORDER BY deployed DESC').all(),
     page: (search:string,status:string,offset:number) => {
       const where=`WHERE (@status='All' OR (@status='Open')=(closed IS NULL)) AND instr(lower(pair||' '||position||' '||mint||' '||coalesce(reason,'')),lower(@search))>0`;
@@ -98,11 +118,12 @@ export function jupiterJourney(root: string, directory: string) {
     detail: (id:number,after:number) => {
       const meta=db.prepare('SELECT screening,triggered,outcome,closed FROM journeys WHERE id=?').get(id) as {screening:string;triggered:string;outcome:string;closed:string}|undefined;
       const rows=db.prepare('SELECT at,pnl,pnl_at,error,asset FROM observations WHERE journey=? AND at>? ORDER BY at').all(id,after) as {at:number;pnl:number;pnl_at:number;error:string;asset:string}[];
-      return {...meta,screening:JSON.parse(meta?.screening??'null'),samples:rows.map(r=>{
+      const shadow=JSON.parse((db.prepare('SELECT result FROM shadow_results WHERE journey=?').pluck().get(id) as string)??'null');
+      return {...meta,shadow,screening:JSON.parse(meta?.screening??'null'),samples:rows.map(r=>{
         const a=JSON.parse(r.asset);
         return {...r,asset:a?{holderCount:a.holderCount,liquidity:a.liquidity,audit:{botHoldersPercentage:a.audit?.botHoldersPercentage},stats1m:{buyVolume:a.stats1m?.buyVolume,sellVolume:a.stats1m?.sellVolume}}:null};
       })};
     },
-    stop: async () => {stopped=true; while(busy) await new Promise(resolve=>setTimeout(resolve,50)); db.close();}
+    stop: async () => {stopped=true; while(busy||syncing) await new Promise(resolve=>setTimeout(resolve,50)); db.close();}
   };
 }

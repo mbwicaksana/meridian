@@ -24,13 +24,14 @@ export function JupiterJourney() {
   const list=useQuery({queryKey:['journeys',search,status,offset],queryFn:()=>api<{rows:Journey[];total:number}>(`/api/jupiter-journeys/page?${new URLSearchParams({search,status,offset:String(offset)})}`),refetchInterval:30000});
   const rows=list.data?.rows??[];
   const position=rows.find(x=>x.id===chosen);
-  type Detail={screening:unknown;samples:Sample[];triggered:string|null;outcome:string|null;closed:string|null};
+  type Detail={screening:unknown;samples:Sample[];triggered:string|null;outcome:string|null;closed:string|null;shadow:null|{gap:number;anchor:number;delta:number|null;last:number;skipped:number;flips:{at:number;anchor:number;active:number;from:number;to:number;drop:number}[]}};
   const key=['journey-summary',position?.id];
   const detail=useQuery({queryKey:key,enabled:!!position,queryFn:async()=>{
     const previous=cache.getQueryData<Detail>(key);
     const delta=await api<Detail>(`/api/jupiter-journeys/${position!.id}?after=${previous?.samples.at(-1)?.at??0}`);
     return {...delta,samples:[...(previous?.samples??[]),...delta.samples]};
-  },refetchInterval:q=>q.state.data?.outcome?false:15000});
+  },refetchInterval:q=>q.state.data?.outcome&&q.state.data.shadow?.last?false:15000});
+  const shadow=detail.data?.shadow;
   const samples=detail.data?.samples??[];
   const captured=samples.filter(s=>s.asset);
   const latest=captured.at(-1);
@@ -57,6 +58,11 @@ export function JupiterJourney() {
       {detail.isError?<ErrorState error={detail.error}/>:detail.isLoading?<LoadingState/>:<>
       {captured[0] && <p>First market observation: {time(captured[0].at)} · {Math.round((captured[0].at-Date.parse(position.deployed))/1000)} seconds after deployment. Earlier market data was not recorded.</p>}
       <p>Exit trigger: {detail.data?.triggered?`${time(detail.data.triggered)} · ${detail.data.outcome}`:'Not recorded'}</p>
+      <div className="replay-summary"><strong>Gradual Bid-Ask Flip · Simulation only</strong>
+        {shadow?.last?<><p>{shadow.flips.length} flips · Trigger: {shadow.gap} bins · Anchor: {shadow.anchor} · Last observation: {time(shadow.last)} · Skipped ticks: {shadow.skipped}</p>
+          {shadow.flips.map((f,i)=><p key={f.at}>#{i+1} · {time(f.at)} · {f.anchor} → {f.active} (−{f.drop.toFixed(2)}%) · Redistributed bins {f.from} to {f.to}</p>)}
+          <p>Estimated inventory difference vs. no flip: {shadow.delta?.toFixed(6)} SOL. Linear weights, same exit window. Excludes fees, execution costs and partial fills.</p></>:<p>Replay unavailable or pending.</p>}
+      </div>
       <div className="metric-grid"><Metric label="Captured snapshots" value={String(captured.length)} note={`${samples.length-captured.length} unavailable`}/><Metric label="Latest holders" value={display(latest?.asset?.holderCount)}/><Metric label="Latest bot holders (%)" value={display(latest?.asset?.audit?.botHoldersPercentage)}/><Metric label="Latest liquidity (USD)" value={display(latest?.asset?.liquidity)}/></div>
       {!samples.length?<p>No snapshots recorded yet.</p>:<><label>Chart metric <select value={metric} onChange={e=>setMetric(e.target.value)}>{Object.keys(metrics).map(name=><option key={name}>{name}</option>)}</select></label>
       <Chart ariaLabel={`${metric} over time`} option={{tooltip:{trigger:'axis'},xAxis:{type:'time',axisLabel:{formatter:(v:number)=>new Date(v).toLocaleTimeString('en-GB',{timeZone:'Asia/Jakarta'})}},yAxis:{type:'value',scale:true},dataZoom:[{type:'inside'}],series:[{type:'line',name:metric,markLine:{symbol:'none',data:[...(detail.data?.triggered?[{name:'Exit trigger',xAxis:Date.parse(detail.data.triggered)}]:[]),...(position.closed?[{name:'Closed',xAxis:Date.parse(position.closed)}]:[])]},data:metric==='Position P&L (%)'?[...new Map(samples.filter(s=>s.pnl_at!=null&&s.pnl!=null).map(s=>[s.pnl_at!,s.pnl])).entries()].sort((a,b)=>a[0]-b[0]):samples.flatMap((s,i)=>[...(i&&s.at-samples[i-1].at>180000?[[samples[i-1].at+1,null]]:[]),[s.at,metrics[metric](s)??null]])}]}}/>

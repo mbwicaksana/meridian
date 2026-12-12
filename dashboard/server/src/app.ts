@@ -64,11 +64,14 @@ export function buildApp(options: BuildOptions): FastifyInstance {
   app.get("/health", async () => ({ ok: true }));
   const journeys = jupiterJourney(config.meridianRoot,path.dirname(config.databasePath));
   let sampler: NodeJS.Timeout;
+  let shadowTimer: NodeJS.Timeout;
   app.addHook('onListen', async () => {
     const run = () => journeys.tick().catch(err=>app.log.error(err,'Jupiter recorder'));
     sampler=setInterval(run,5000); sampler.unref(); void run();
+    const shadow=()=>journeys.syncShadow().catch(err=>app.log.error(err,'Shadow replay'));
+    shadowTimer=setInterval(shadow,15000);shadowTimer.unref();void shadow();
   });
-  app.addHook('onClose',async()=>{clearInterval(sampler); await journeys.stop();});
+  app.addHook('onClose',async()=>{clearInterval(sampler);clearInterval(shadowTimer); await journeys.stop();});
   app.get('/api/jupiter-journeys',async()=>journeys.list());
   app.get<{Querystring:{search?:string;status?:string;offset?:number}}>('/api/jupiter-journeys/page',async ({query})=>journeys.page(String(query.search??'').slice(0,200),enumValue(query.status,['All','Open','Closed'] as const,'All'),integer(query.offset,0,0,Number.MAX_SAFE_INTEGER)));
   app.get<{Params:{id:string};Querystring:{after?:number}}>('/api/jupiter-journeys/:id',async req=>journeys.detail(integer(req.params.id,0,1,Number.MAX_SAFE_INTEGER),integer(req.query.after,0,0,Number.MAX_SAFE_INTEGER)));
