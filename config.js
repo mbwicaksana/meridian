@@ -216,6 +216,7 @@ function gmgnArray(key, legacyKey, fallback) {
 
 export const config = {
   youngTokenRiskSizing: u.youngTokenRiskSizing,
+  gradualBidAskFlip: u.gradualBidAskFlip,
   screeningBlackout: validateScreeningBlackoutConfig(u),
   // ─── Risk Limits ─────────────────────────
   risk: {

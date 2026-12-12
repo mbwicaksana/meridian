@@ -139,6 +139,11 @@ function getConnection() {
   return getPrimaryRpcConnection();
 }
 
+export async function monitorFlip(options){
+  const {runFlip}=await import('./flip-live.js');
+  return runFlip({...options,rpc:getConnection(),wallet:getWallet(),reserve:config.management.gasReserve});
+}
+
 function getFallbackConnection() {
   return getFallbackRpcConnection();
 }

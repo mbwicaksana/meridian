@@ -267,6 +267,8 @@ let _screeningLastTriggered = 0; // epoch ms — prevents management from spammi
 let _opportunityBusy = false; // prevents overlapping opportunity poller cycles
 let _lastOpportunityConfigDiagnostic = null;
 let _entryBusy = false; // prevents concurrent deploy-capable paths
+import {monitorFlip} from './tools/dlmm.js';
+const flipEvidence=new Map();
 const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletSnapshots({
   file: new URL("./wallet-snapshots.json", import.meta.url),
   observe: async () => {
@@ -2057,6 +2059,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
         const { priorityExit, deferredExit, positiveExit } = evaluatePnlPollPosition(p, protectionScan, pollTickId, inClaimCooldown, confirmTicks);
         const pnlSnapshot = buildPnlTickSnapshot(p, getTrackedPosition(p.position), pollTickId, {}, positiveExit);
         logSnapshot(pnlSnapshot);
+        flipEvidence.delete(p.position);
         if (_closeReconciliationPending.has(p.position)) continue;
         if (inClaimCooldown) continue;
         const closeRule = priorityExit || deferredExit ? null : getDeterministicCloseRule(p, config.management);
@@ -2084,6 +2087,22 @@ Summarize the current portfolio health, total fees earned, and performance of al
         const fire = signal === "RECOVERY_GUARD" || signal === "STOP_LOSS" || signal === "TRAILING_TP" || signal === "TAKE_PROFIT" || signal?.startsWith("INVENTORY_GUARD_")
           ? true
           : registerExitSignal(p.position, signal, confirmTicks).fire;
+        const c=config.gradualBidAskFlip;
+        if(!signal&&c?.mode==='live'&&!config.dryRun&&!p.price_missing_raw){
+          const tracked=getTrackedPosition(p.position);
+          if(tracked&&!tracked.closed){
+            flipEvidence.set(p.position,pnlSnapshot);
+            const current=()=>{
+              const latest=getTrackedPosition(p.position);
+              const evidence=flipEvidence.get(p.position);
+              return !shutdownStarted&&!_managementBusy&&!_entryBusy&&!isClaimCooldownActive()&&!_closeInFlightPositions.has(p.position)&&
+                !_closeReconciliationPending.has(p.position)&&latest?.deployed_at===tracked.deployed_at&&!latest.closed&&!latest.close_intent_active&&
+                !latest.pending_close_trigger&&evidence?.active_bin===pnlSnapshot.active_bin&&evidence.pnl_pct_suspicious===false&&evidence.pnl_pct>config.management.stopLossPct;
+            };
+            void monitorFlip({p:tracked,t:pnlSnapshot,c,stop:config.management.stopLossPct,current,
+              notify:msg=>{log('flip',msg);sendMessage(msg).catch(()=>{});}}).catch(e=>log('cron_error',`Flip retry ${p.position}: ${e.code??e.name}`));
+          }
+        }
         if (!signal || !fire) continue;
 
         _managementBusy = true;
