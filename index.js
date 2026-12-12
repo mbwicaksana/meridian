@@ -268,6 +268,9 @@ let _opportunityBusy = false; // prevents overlapping opportunity poller cycles
 let _lastOpportunityConfigDiagnostic = null;
 let _entryBusy = false; // prevents concurrent deploy-capable paths
 import {monitorFlip} from './tools/dlmm.js';
+import {recordFlipTick,reconcileFlips} from './tools/flip-live.js';
+import {TRADE_HISTORY_PATH as flipHistoryRoot} from './trade-history.js';
+import {getPrimaryRpcConnection as flipRpc} from './tools/rpc.js';
 const flipEvidence=new Map();
 const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletSnapshots({
   file: new URL("./wallet-snapshots.json", import.meta.url),
@@ -2027,6 +2030,14 @@ Summarize the current portfolio health, total fees earned, and performance of al
   // Fast PnL poller — updates peak/exit state between management cycles, no LLM.
   // Interval is config.pnl.pollIntervalSec (default 3s).
   let _pnlPollBusy = false;
+  const auditError=e=>log('cron_error',`Flip audit retry: ${e.code??e.name}`);
+  const audit=async()=>{
+    if(shutdownStarted)return;
+    try{await reconcileFlips(flipRpc(),flipHistoryRoot,msg=>{log('flip',msg);sendMessage(msg).catch(()=>{});},auditError);}
+    catch(e){auditError(e);}
+  };
+  setInterval(audit,10000).unref();
+  void audit();
   const pnlPollIntervalSec = Math.max(1, Number(config.pnl?.pollIntervalSec ?? 3));
   const pnlPollIntervalMs = pnlPollIntervalSec * 1000;
   const pnlPollInterval = setInterval(async () => {
@@ -2059,6 +2070,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
         const { priorityExit, deferredExit, positiveExit } = evaluatePnlPollPosition(p, protectionScan, pollTickId, inClaimCooldown, confirmTicks);
         const pnlSnapshot = buildPnlTickSnapshot(p, getTrackedPosition(p.position), pollTickId, {}, positiveExit);
         logSnapshot(pnlSnapshot);
+        try{recordFlipTick(getTrackedPosition(p.position),pnlSnapshot,config.gradualBidAskFlip);}catch(e){auditError(e);}
         flipEvidence.delete(p.position);
         if (_closeReconciliationPending.has(p.position)) continue;
         if (inClaimCooldown) continue;

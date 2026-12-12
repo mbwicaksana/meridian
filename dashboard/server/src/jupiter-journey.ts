@@ -1,4 +1,12 @@
 import Database from 'better-sqlite3';
+import {readFileSync} from 'node:fs';
+function liveReport(root:string,position:string,deployed:string){
+  if(!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(position))return null;
+  try{
+    const report=JSON.parse(readFileSync(path.join(root,'trade-history','flips',`${position}-${Date.parse(deployed)}.json`),'utf8'));
+    return report.position===position&&report.deployed_at===deployed&&Array.isArray(report.events)?report:null;
+  }catch{return null;}
+}
 import { flipShadow } from './flip-shadow.js';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -119,7 +127,9 @@ export function jupiterJourney(root: string, directory: string) {
       const meta=db.prepare('SELECT screening,triggered,outcome,closed FROM journeys WHERE id=?').get(id) as {screening:string;triggered:string;outcome:string;closed:string}|undefined;
       const rows=db.prepare('SELECT at,pnl,pnl_at,error,asset FROM observations WHERE journey=? AND at>? ORDER BY at').all(id,after) as {at:number;pnl:number;pnl_at:number;error:string;asset:string}[];
       const shadow=JSON.parse((db.prepare('SELECT result FROM shadow_results WHERE journey=?').pluck().get(id) as string)??'null');
-      return {...meta,shadow,screening:JSON.parse(meta?.screening??'null'),samples:rows.map(r=>{
+      const identity=db.prepare('SELECT position,deployed FROM journeys WHERE id=?').get(id) as {position:string;deployed:string}|undefined;
+      const live=identity?liveReport(root,identity.position,identity.deployed):null;
+      return {...meta,live,shadow,screening:JSON.parse(meta?.screening??'null'),samples:rows.map(r=>{
         const a=JSON.parse(r.asset);
         return {...r,asset:a?{holderCount:a.holderCount,liquidity:a.liquidity,audit:{botHoldersPercentage:a.audit?.botHoldersPercentage},stats1m:{buyVolume:a.stats1m?.buyVolume,sellVolume:a.stats1m?.sellVolume}}:null};
       })};

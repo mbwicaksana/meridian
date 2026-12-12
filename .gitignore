@@ -75,3 +75,4 @@ wallet-snapshots.json.tmp
 wallet-capital-flows.json
 wallet-capital-flows.json.tmp
 /flip-live.sqlite*
+/trade-history/flips/

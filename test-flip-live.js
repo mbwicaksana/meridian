@@ -1,4 +1,28 @@
 import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {openJournal,observe} from './tools/flip-audit.js';
+import {reconcileFlips} from './tools/flip-live.js';
+test('restart without open positions reconciles delayed receipts once and preserves failed fees',async ctx=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'audit-'));
+  const file=path.join(root,'journal');
+  let db=openJournal(file);
+  ctx.after(()=>{db.close();fs.rmSync(root,{recursive:true});});
+  const entry={...p,position:'A'.repeat(44)};
+  observe(db,entry,t,c);
+  for(const sig of ['bad','good'])db.prepare('INSERT INTO attempts(id,seq,sig,state,created) VALUES(?,1,?,?,?)').run(entry.position+':'+entry.deployed_at,sig,sig==='good'?'pending':'failed',Date.now());
+  db.close();db=openJournal(file);
+  let ready=false,notifications=0;
+  const rpc={getSignatureStatuses:async()=>({value:[{confirmationStatus:'finalized',err:null}]}),getTransaction:async sig=>ready?{meta:{fee:5000,err:sig==='good'?null:{}}}:null};
+  const run=()=>reconcileFlips(rpc,root,()=>notifications++,assert.fail,db);
+  const read=()=>JSON.parse(fs.readFileSync(path.join(root,'flips',`${entry.position}-${Date.parse(entry.deployed_at)}.json`)));
+  await run();assert.equal(read().network_fees_sol,null);
+  ready=true;await run();await run();
+  assert.equal(notifications,1);assert.equal(read().network_fees_sol,0.00001);
+  assert.equal(read().successful_flips,1);assert.equal(read().failed_attempts,1);
+  assert.equal(read().events[1].after,null);
+});
 import assert from 'node:assert/strict';
 import {eligible,resolvePending} from './tools/flip-live.js';
 const p={position:'a',deployed_at:new Date(Date.now()-60000).toISOString(),strategy:'bid_ask',amount_x:0,closed:false,bin_step:100,active_bin_at_deploy:-531,bin_range:{min:-600,max:-531},filter_snapshot:{observed:{market_cap:300001}},token_age_hours_at_deploy:48};

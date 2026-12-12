@@ -115,6 +115,7 @@ export function buildTradeHistoryRecord(performance) {
       },
     },
     references: {
+      ...(Number.isFinite(Date.parse(performance.deployed_at))?{gradual_bid_ask_flip:`flips/${safePosition(performance.position)}-${Date.parse(performance.deployed_at)}.json`}:{}),
       trigger_id: performance.trigger_id ?? performance.trigger_snapshot?.trigger_id ?? null,
       guard_episode_id: performance.guard_episode_id ?? null,
       guard_branch: performance.guard_branch ?? null,
@@ -143,6 +144,7 @@ export function ensureTradeHistoryRecord(performance, options = {}) {
     try {
       const parsed = JSON.parse(existing);
       const comparable = structuredClone(record);
+      if(!Object.hasOwn(parsed.references??{},'gradual_bid_ask_flip'))delete comparable.references.gradual_bid_ask_flip;
       for (const field of POLICY_EVIDENCE_FIELDS) {
         if (!Object.hasOwn(parsed.deploy || {}, field) && comparable.deploy[field] == null) {
           delete comparable.deploy[field];

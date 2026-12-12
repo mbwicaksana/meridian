@@ -2,6 +2,7 @@ import BN from 'bn.js';
 import {PublicKey, TransactionMessage, VersionedTransaction} from '@solana/web3.js';
 import {NATIVE_MINT} from '@solana/spl-token';
 import bs58 from 'bs58';
+import {openJournal,observe,publish,collectReceipt,snapshot} from './flip-audit.js';
 
 export function eligible(p,t,c,stop,anchor,count){
   const cap=p?.filter_snapshot?.observed?.market_cap,age=p?.token_age_hours_at_deploy;
@@ -32,37 +33,61 @@ export async function resolvePending(rpc,row){
 
 let db;
 const busy=new Set(),next=new Map();
+let syncing=false;
+export async function reconcileFlips(rpc,root,notify,onError,store=db??=openJournal()){
+  if(syncing)return;
+  syncing=true;
+  try{
+    const rows=store.prepare(`SELECT * FROM attempts WHERE state='pending' OR (state IN ('done','failed') AND receipt IS NULL) ORDER BY state='pending' DESC`).all();
+    for(const row of rows){
+      if(busy.has(row.id))continue;
+      try{
+        if(row.state==='pending'){
+          row.state=await resolvePending(rpc,row);
+          if(row.state==='pending')continue;
+          const changed=store.prepare("UPDATE attempts SET state=?,resolved=? WHERE sig=? AND state='pending'").run(row.state,new Date().toISOString(),row.sig);
+          if(!changed.changes)continue;
+          if(row.state!=='done')next.set(row.id,Date.now()+60000);
+          notify(`Flip #${row.seq} ${row.state} · ${row.id.split(':')[0]} · bin ${row.bin} · ${row.sig}`);
+        }
+        if(row.state!=='expired')await collectReceipt(store,rpc,row);
+      }catch(e){onError(e);}
+    }
+  }finally{syncing=false;publish(store,root);}
+}
+
+export function recordFlipTick(p,t,c){
+  if(p&&!p.closed&&c?.mode==='live')observe(db??=openJournal(),p,t,c);
+}
 export async function runFlip({rpc,wallet,p,t,c,stop,current,notify,reserve}){
   const id=p.position+':'+p.deployed_at;
   if(busy.has(id)||Date.now()<next.get(id)||process.env.DRY_RUN==='true'||wallet.publicKey.toString()!==p.owner_wallet)return;
   busy.add(id);
+  let stage='journal',signature;
   try{
-    if(!db){
-      const {DatabaseSync}=await import('node:sqlite');
-      const store=new DatabaseSync('flip-live.sqlite');
-      store.exec(`CREATE TABLE IF NOT EXISTS attempts(id TEXT,seq INTEGER,bin INTEGER,sig TEXT PRIMARY KEY,expiry INTEGER,state TEXT,amount TEXT,dust TEXT,created INTEGER);
-        CREATE UNIQUE INDEX IF NOT EXISTS once_per_flip ON attempts(id,seq) WHERE state IN ('pending','done')`);
-      db=store;
-    }
+    db??=openJournal();
     const row=db.prepare("SELECT * FROM attempts WHERE id=? AND state IN ('pending','done') ORDER BY seq DESC LIMIT 1").get(id);
-    if(row?.state==='pending'){
-      const state=await resolvePending(rpc,row);
-      if(state==='pending')return;
-      db.prepare('UPDATE attempts SET state=? WHERE sig=?').run(state,row.sig);
-      notify(`Flip #${row.seq} ${state} · ${p.pool_name} · bin ${row.bin} · ${row.sig}`);
-      if(state!=='done')next.set(id,Date.now()+60000);
-      return;
-    }
+    if(row?.state==='pending')return;
     const n=row?.seq??0,anchor=row?.bin??p.bin_range?.max;
     const valid=()=>eligible(p,t,c,stop,anchor,n)&&current();
     if(!valid())return;
+    stage='prepare';
     const {tx,block,amount,dust}=await prepareFlip(rpc,p,t.active_bin);
     if(!valid()||!Number.isFinite(reserve)||reserve<0||await rpc.getBalance(wallet.publicKey,'confirmed')<reserve*1e9+10000000||!valid())return;
     tx.sign([wallet]);
     const sig=bs58.encode(tx.signatures[0]);
-    db.prepare("INSERT INTO attempts VALUES(?,?,?,?,?,'pending',?,?,?)").run(id,n+1,t.active_bin,sig,block.lastValidBlockHeight,amount,dust,Date.now());
+    const evidence={anchor,drop_pct:100*(1-(1+p.bin_step/10000)**(t.active_bin-anchor)),from:t.active_bin+1,to:p.bin_range.max,config:c,before:snapshot(t)};
+    db.prepare("INSERT INTO attempts(id,seq,bin,sig,expiry,state,amount,dust,created,evidence) VALUES(?,?,?,?,?,'pending',?,?,?,?)").run(id,n+1,t.active_bin,sig,block.lastValidBlockHeight,amount,dust,Date.now(),JSON.stringify(evidence));
+    signature=sig;
+    stage='send';
     await rpc.sendRawTransaction(tx.serialize(),{skipPreflight:false,preflightCommitment:'confirmed',maxRetries:0});
-  }catch(e){next.set(id,Date.now()+15000);throw e;}
+  }catch(e){
+    next.set(id,Date.now()+15000);
+    const reason=/^(Position or bin changed|Invalid ask inventory|Unsafe net transfer|Unexpected rebalance instructions|Unsafe rebalance limits|Unsupported flip transaction|Flip preflight)/.test(e.message)?e.message.slice(0,250):String(e.code??e.name);
+    if(signature)db.prepare('UPDATE attempts SET send_error=? WHERE sig=?').run(reason,signature);
+    else if(stage==='prepare')db.prepare('INSERT INTO flip_errors VALUES(?,?,?,?,?)').run(id,Date.now(),stage,reason,t.active_bin);
+    throw e;
+  }
   finally{busy.delete(id);}
 }
 
