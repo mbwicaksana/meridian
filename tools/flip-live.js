@@ -1,8 +1,17 @@
 import BN from 'bn.js';
-import {PublicKey, TransactionMessage, VersionedTransaction} from '@solana/web3.js';
+import {setTimeout as delay} from 'node:timers/promises';
+import {PublicKey, SYSVAR_CLOCK_PUBKEY, Transaction, TransactionMessage, VersionedTransaction} from '@solana/web3.js';
 import {NATIVE_MINT} from '@solana/spl-token';
 import bs58 from 'bs58';
 import {openJournal,observe,publish,collectReceipt,snapshot} from './flip-audit.js';
+import {
+  applyDeployPriorityFee, boundedDeployPriorityFeeObservations, deployWritableAccountKeys,
+  selectDeployPriorityFeeMicroLamports, withDeployRpcTimeout,
+} from '../deploy-transaction-reliability.js';
+
+const FLIP_SEND_DELAYS_MS = [0, 2000, 4000];
+const MIN_REMAINING_BLOCKS = 20;
+const DUST_DENOMINATOR = 1_000_000;
 
 export function eligible(p,t,c,stop,anchor,count){
   const cap=p?.filter_snapshot?.observed?.market_cap,age=p?.token_age_hours_at_deploy;
@@ -59,70 +68,258 @@ export async function reconcileFlips(rpc,root,notify,onError,store=db??=openJour
 export function recordFlipTick(p,t,c){
   if(p&&!p.closed&&c?.mode==='live')observe(db??=openJournal(),p,t,c);
 }
-export async function runFlip({rpc,wallet,p,t,c,stop,current,notify,reserve}){
-  const id=p.position+':'+p.deployed_at;
-  if(busy.has(id)||Date.now()<next.get(id)||process.env.DRY_RUN==='true'||wallet.publicKey.toString()!==p.owner_wallet)return;
+export async function runFlip({rpc, wallet, p, t, c, stop, current, reserve, canSubmit, store, sleep = delay}) {
+  const id = p.position + ':' + p.deployed_at;
+  if (busy.has(id) || Date.now() < next.get(id) || process.env.DRY_RUN === 'true' ||
+      wallet.publicKey.toString() !== p.owner_wallet || !Number.isFinite(reserve) || reserve < 0) return;
   busy.add(id);
-  let stage='journal',signature;
-  try{
-    db??=openJournal();
-    const row=db.prepare("SELECT * FROM attempts WHERE id=? AND state IN ('pending','done') ORDER BY seq DESC LIMIT 1").get(id);
-    if(row?.state==='pending')return;
-    const n=row?.seq??0,anchor=row?.bin??p.bin_range?.max;
-    const valid=()=>eligible(p,t,c,stop,anchor,n)&&current();
-    if(!valid())return;
-    stage='prepare';
-    const {tx,block,amount,dust}=await prepareFlip(rpc,p,t.active_bin);
-    if(!valid()||!Number.isFinite(reserve)||reserve<0||await rpc.getBalance(wallet.publicKey,'confirmed')<reserve*1e9+10000000||!valid())return;
+  let stage = 'journal', signature;
+  try {
+    store ??= (db ??= openJournal());
+    const row = store.prepare("SELECT * FROM attempts WHERE id=? AND state IN ('pending','done') ORDER BY seq DESC LIMIT 1").get(id);
+    if (row?.state === 'pending') return;
+    const n = row?.seq ?? 0, anchor = row?.bin ?? p.bin_range?.max;
+    const valid = () => process.env.DRY_RUN !== 'true' && eligible(p,t,c,stop,anchor,n) && current() === true;
+    if (!valid()) return;
+    stage = 'prepare';
+    const {tx,block,amount,dust,verify,details} = await withDeployRpcTimeout(() => prepareFlip(rpc,p,t.active_bin), {
+      message: 'Flip preparation timeout',
+    });
+    if (!valid()) return;
+    const recheck = () => withDeployRpcTimeout(verify, {timeoutMs: 3000, message: 'Flip verification timeout'});
+    const authorized = proof => proof.balance >= reserve * 1e9 + 10_000_000 && canSubmit() === true && valid();
+    const proof = await recheck();
+    if (!authorized(proof)) return;
     tx.sign([wallet]);
-    const sig=bs58.encode(tx.signatures[0]);
-    const evidence={anchor,drop_pct:100*(1-(1+p.bin_step/10000)**(t.active_bin-anchor)),from:t.active_bin+1,to:p.bin_range.max,config:c,before:snapshot(t)};
-    db.prepare("INSERT INTO attempts(id,seq,bin,sig,expiry,state,amount,dust,created,evidence) VALUES(?,?,?,?,?,'pending',?,?,?,?)").run(id,n+1,t.active_bin,sig,block.lastValidBlockHeight,amount,dust,Date.now(),JSON.stringify(evidence));
-    signature=sig;
-    stage='send';
-    await rpc.sendRawTransaction(tx.serialize(),{skipPreflight:false,preflightCommitment:'confirmed',maxRetries:0});
-  }catch(e){
-    next.set(id,Date.now()+15000);
-    const reason=/^(Position or bin changed|Invalid ask inventory|Unsafe net transfer|Unexpected rebalance instructions|Unsafe rebalance limits|Unsupported flip transaction|Flip preflight)/.test(e.message)?e.message.slice(0,250):String(e.code??e.name);
-    if(signature)db.prepare('UPDATE attempts SET send_error=? WHERE sig=?').run(reason,signature);
-    else if(stage==='prepare')db.prepare('INSERT INTO flip_errors VALUES(?,?,?,?,?)').run(id,Date.now(),stage,reason,t.active_bin);
+    const sig = bs58.encode(tx.signatures[0]), raw = tx.serialize();
+    const evidence = {
+      anchor, drop_pct: 100 * (1 - (1 + p.bin_step / 10000) ** (t.active_bin - anchor)),
+      from: t.active_bin + 1, to: p.bin_range.max, config: c, before: snapshot(t), ...details, broadcasts: [],
+    };
+    stage = 'journal';
+    store.prepare("INSERT INTO attempts(id,seq,bin,sig,expiry,state,amount,dust,created,evidence) VALUES(?,?,?,?,?,'pending',?,?,?,?)")
+      .run(id, n + 1, t.active_bin, sig, block.lastValidBlockHeight, amount, dust, Date.now(), JSON.stringify(evidence));
+    signature = sig;
+    await broadcastFlip({rpc,raw,sig,proof,store,evidence,valid,recheck,authorized,sleep});
+  } catch (e) {
+    const reason = flipError(e);
+    // Re-evaluate a moved bin from the next tick; never re-anchor a signed transaction.
+    if (reason !== 'Position or bin changed') next.set(id, Date.now() + 15000);
+    if (signature) store.prepare('UPDATE attempts SET send_error=? WHERE sig=?').run(reason,signature);
+    else if (stage === 'prepare') store.prepare('INSERT INTO flip_errors VALUES(?,?,?,?,?)').run(id,Date.now(),stage,reason,t.active_bin);
     throw e;
+  } finally {
+    busy.delete(id);
   }
-  finally{busy.delete(id);}
 }
 
-export async function prepareFlip(rpc,p,b) {
-  const {default:DLMM,buildLiquidityStrategyParameters,getLiquidityStrategyParameterBuilder,StrategyType}=await import('@meteora-ag/dlmm');
-  const owner=new PublicKey(p.owner_wallet), key=new PublicKey(p.position);
-  const pool=await DLMM.create(rpc,new PublicKey(p.pool),{skipSolWrappingOperation:true});
-  const {positionData:d}=await pool.getPosition(key);
-  const {min,max}=p.bin_range;
-  if(!d.owner.equals(owner)||d.lowerBinId!==min||d.upperBinId!==max||b<min||b>=max||pool.lbPair.activeId!==b||pool.lbPair.binStep!==p.bin_step||
-    pool.tokenX.publicKey.toString()!==p.base_mint||!pool.tokenY.publicKey.equals(NATIVE_MINT)) throw Error('Position or bin changed');
-  const bins=d.positionBinData.filter(x=>x.binId>b);
-  const x=bins.reduce((sum,v)=>sum.add(new BN(v.positionXAmount)),new BN(0));
-  if(!x.gtn(0)||bins.some(v=>!new BN(v.positionYAmount).isZero())) throw Error('Invalid ask inventory');
-  const lo=new BN(b+1),hi=new BN(max),one=new BN(1),width=new BN(max-b),zero=new BN(0);
-  const params=buildLiquidityStrategyParameters(x,zero,one,width,new BN(p.bin_step),true,new BN(b),getLiquidityStrategyParameterBuilder(StrategyType.BidAsk));
-  const sim=await pool.simulateRebalancePosition(key,d,false,false,[{...params,minDeltaId:one,maxDeltaId:width,favorXInActiveBin:true}],
-    [{minBinId:lo,maxBinId:hi,bps:new BN(10000)}]);
-  const s=sim.simulationResult;
+export function flipError(e) {
+  const message = String(e?.message ?? '');
+  if (/^(Position or bin changed|Invalid ask inventory|Unsafe net transfer|Unexpected rebalance instructions|Unsafe rebalance limits|Unsupported flip transaction|Flip preflight|Flip signature mismatch|Flip (?:send|verification|status|preparation) timeout|Flip blockhash)/.test(message)) return message.slice(0,250);
+  if (/blockhash ?not ?found/i.test(message)) return 'BlockhashNotFound';
+  if (/minimum context slot/i.test(message)) return 'context_slot_behind';
+  if (/simulation failed/i.test(message)) return 'simulation_failed';
+  if (/429|rate limit/i.test(message)) return 'rate_limited';
+  return String(e?.code ?? e?.name ?? 'Error');
+}
+
+// The journal owns resolution. Neither an RPC acceptance nor a timeout permits
+// another signature. A retry sends the very same bytes while still authorized.
+async function broadcastFlip({rpc, raw, sig, proof, store, evidence, valid, recheck, authorized, sleep}) {
+  for (const [round, wait] of FLIP_SEND_DELAYS_MS.entries()) {
+    if (round) {
+      await sleep(wait);
+      if (!valid()) return;
+      const status = await withDeployRpcTimeout(() => rpc.getSignatureStatuses([sig], {searchTransactionHistory: true}), {
+        timeoutMs: 3000, message: 'Flip status timeout',
+      });
+      if (status.value[0] !== null || !valid()) return;
+      proof = await recheck();
+      if (!authorized(proof) || !store.prepare("SELECT 1 FROM attempts WHERE sig=? AND state='pending'").get(sig)) return;
+    }
+    const event = {at: Date.now(), slot: proof.slot, block_height: proof.height};
+    evidence.broadcasts.push(event);
+    try {
+      const result = await withDeployRpcTimeout(() => rpc.sendRawTransaction(raw, {
+        skipPreflight: false, preflightCommitment: 'confirmed', minContextSlot: proof.slot, maxRetries: 0,
+      }), {timeoutMs: 5000, message: 'Flip send timeout'});
+      if (result !== sig) throw Error('Flip signature mismatch');
+      event.outcome = 'accepted';
+    } catch (e) {
+      const message = String(e?.message ?? '');
+      if (/already (?:been )?(?:processed|confirmed)/i.test(message)) {
+        event.outcome = 'already_processed';
+        return;
+      }
+      event.outcome = flipError(e);
+      // web3 labels even a lagging RPC bank as a simulation failure. Never
+      // rebuild after signing; only the original bytes can go to a fresher bank.
+      const bankBehind = event.outcome === 'BlockhashNotFound' || event.outcome === 'context_slot_behind';
+      if ((!bankBehind && /signature mismatch|simulation failed|preflight/i.test(message)) || round === FLIP_SEND_DELAYS_MS.length - 1) throw e;
+    } finally {
+      store.prepare('UPDATE attempts SET evidence=? WHERE sig=?').run(JSON.stringify(evidence),sig);
+    }
+  }
+}
+
+// At a fixed BidAsk slope the allocation is monotone in the integer intercept.
+// Only adjust it when the SDK's original residual exceeds one ppm of inventory.
+export function planFlipDeposit(sdk, x, b, max, binStep) {
+  const one = new BN(1), width = new BN(max - b), active = new BN(b), step = new BN(binStep);
+  const params = sdk.buildLiquidityStrategyParameters(x, new BN(0), one, width, step, true, active,
+    sdk.getLiquidityStrategyParameterBuilder(sdk.StrategyType.BidAsk));
+  const residual = offset => x.sub(sdk.getAmountInBinsAskSide(active, step, one, width, params.deltaX, params.x0.addn(offset))
+    .reduce((total, bin) => total.add(bin.amountX), new BN(0)));
+  const original = residual(0), limit = x.divn(DUST_DENOMINATOR);
+  let offset = 0, dust = original;
+  if (original.gt(limit) && params.deltaX.gtn(0)) {
+    // A width-sized offset already adds at least one whole slope step.
+    let low = 1, high = max - b;
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2), remaining = residual(mid);
+      if (remaining.isNeg()) {
+        high = mid - 1;
+      } else {
+        offset = mid;
+        dust = remaining;
+        low = mid + 1;
+      }
+    }
+  }
+  if (dust.isNeg() || dust.gt(limit) || !params.deltaX.gtn(0)) {
+    throw Error(`Unsafe net transfer: dust x=${x} original=${original} best=${dust} limit=${limit}`);
+  }
+  const deposit = {...params, x0: params.x0.addn(offset), minDeltaId: one, maxDeltaId: width, favorXInActiveBin: true};
+  return {deposit, original, dust, offset};
+}
+
+// Read the pair, position, bin arrays and gas balance from a single confirmed bank.
+async function readFlipState(sdk, rpc, pool, key, p, b, minContextSlot) {
+  const {program, pubkey} = pool, {min, max} = p.bin_range, owner = new PublicKey(p.owner_wallet);
+  const arrays = sdk.getBinArrayKeysCoverage(new BN(min), new BN(max), pubkey, program.programId);
+  const keys = [pubkey, key, owner, SYSVAR_CLOCK_PUBKEY, ...arrays];
+  const {context, value} = await rpc.getMultipleAccountsInfoAndContext(keys, {commitment: 'confirmed', minContextSlot});
+  const [pair, account, wallet, clock, ...bins] = value;
+  if (!Number.isSafeInteger(context.slot) || context.slot < minContextSlot || value.length !== keys.length ||
+      ![pair,account,...bins].every(a => a?.owner?.equals(program.programId)) || !Number.isSafeInteger(wallet?.lamports)) {
+    throw Error('Invalid ask inventory: incomplete account snapshot');
+  }
+  const lb = sdk.decodeAccount(program,'lbPair',pair.data), pos = sdk.wrapPosition(program,key,account);
+  if (lb.activeId !== b || lb.binStep !== p.bin_step || lb.tokenXMint.toString() !== p.base_mint || !lb.tokenYMint.equals(NATIVE_MINT) ||
+      !pos.owner().equals(owner) || !pos.lbPair().equals(pubkey) || !pos.lowerBinId().eqn(min) || !pos.upperBinId().eqn(max)) {
+    throw Error('Position or bin changed');
+  }
+  const map = new Map(bins.map((a, i) => {
+    const array = sdk.decodeAccount(program,'binArray',a.data);
+    if (!array.lbPair.equals(pubkey) || !sdk.deriveBinArray(pubkey,array.index,program.programId)[0].equals(arrays[i])) {
+      throw Error('Invalid ask inventory: bin array mismatch');
+    }
+    return [arrays[i].toBase58(), array];
+  }));
+  const d = await sdk.default.processPosition(program, lb, sdk.ClockLayout.decode(clock.data), pos, pool.tokenX.mint,
+    pool.tokenY.mint, pool.rewards[0]?.mint, pool.rewards[1]?.mint, map);
+  const asks = d.positionBinData.filter(bin => bin.binId > b);
+  const x = asks.reduce((sum, v) => sum.add(new BN(v.positionXAmount)), new BN(0));
+  if (asks.length !== max - b || !x.gtn(0) || asks.some(v => !new BN(v.positionYAmount).isZero())) throw Error('Invalid ask inventory');
+  return {d, x, account: account.data, slot: context.slot, balance: wallet.lamports};
+}
+
+export async function prepareFlip(rpc, p, b) {
+  const sdk = await import('@meteora-ag/dlmm');
+  const owner = new PublicKey(p.owner_wallet), key = new PublicKey(p.position);
+  const pool = await sdk.default.create(rpc, new PublicKey(p.pool), {skipSolWrappingOperation: true});
+  const {min, max} = p.bin_range;
+  if (b < min || b >= max || max - min + 1 > sdk.MAX_BINS_PER_POSITION.toNumber() ||
+      pool.lbPair.activeId !== b || pool.lbPair.binStep !== p.bin_step ||
+      pool.tokenX.publicKey.toString() !== p.base_mint || !pool.tokenY.publicKey.equals(NATIVE_MINT)) {
+    throw Error('Position or bin changed');
+  }
+  const initial = await readFlipState(sdk, rpc, pool, key, p, b, 0);
+  const {d, x} = initial;
+  const {deposit, original, dust, offset} = planFlipDeposit(sdk, x, b, max, p.bin_step);
+  const sim = await pool.simulateRebalancePosition(key, d, false, false, [deposit],
+    [{minBinId: new BN(b + 1), maxBinId: new BN(max), bps: new BN(10000)}]);
+  if (sim.rebalancePosition.lbPair.activeId !== b) throw Error('Position or bin changed');
+  const s = sim.simulationResult;
   // SDK actual amounts are NET wallet transfers, not gross redistribution.
-  if(![s.actualAmountXDeposited,s.actualAmountYDeposited,s.actualAmountYWithdrawn,s.amountYDeposited,s.rentalCostLamports].every(a=>a.isZero())||
-    !s.amountXDeposited.gtn(0)||!s.amountXDeposited.add(s.actualAmountXWithdrawn).eq(x)||s.actualAmountXWithdrawn.muln(1000000).gt(x)) throw Error('Unsafe net transfer');
-  const {initBinArrayInstructions,rebalancePositionInstruction:ix}=await pool.rebalancePosition(sim,zero,owner,0);
-  const last=ix.at(-1),coder=pool.program.coder.instruction;
-  const decoded=coder.decode(last.data);
-  if(initBinArrayInstructions.length||!last.programId.equals(pool.program.programId)||decoded?.name!=='rebalanceLiquidity')throw Error('Unexpected rebalance instructions');
-  decoded.data.params.shrinkMode=3; // NoShrinkBoth; SDK defaults to ShrinkBoth.
-  const limits=decoded.data.params;
-  if(limits.activeId!==b||limits.maxActiveBinSlippage!==0||limits.shouldClaimFee||limits.shouldClaimReward||
-    !limits.maxDepositXAmount.isZero()||!limits.maxDepositYAmount.isZero())throw Error('Unsafe rebalance limits');
-  last.data=coder.encode(decoded.name,decoded.data);
-  const block=await rpc.getLatestBlockhash('confirmed');
-  const tx=new VersionedTransaction(new TransactionMessage({payerKey:owner,recentBlockhash:block.blockhash,instructions:ix}).compileToV0Message());
-  if(tx.serialize().length>1232||tx.signatures.length!==1)throw Error('Unsupported flip transaction');
-  const {value}=await rpc.simulateTransaction(tx,{sigVerify:false,commitment:'confirmed'});
-  if(value.err)throw Error(`Flip preflight ${JSON.stringify(value.err)} ${value.logs?.filter(l=>l.includes('Error')).at(-1)??''}`);
-  return {tx,block,amount:x.toString(),dust:s.actualAmountXWithdrawn.toString()};
+  for (const field of ['actualAmountXDeposited','actualAmountYDeposited','actualAmountYWithdrawn','amountYDeposited','rentalCostLamports']) {
+    if (!s[field].isZero()) throw Error(`Unsafe net transfer: ${field}=${s[field]}`);
+  }
+  if (!s.amountXDeposited.gtn(0) || !s.amountXDeposited.add(s.actualAmountXWithdrawn).eq(x) ||
+      !s.actualAmountXWithdrawn.eq(dust) || dust.muln(DUST_DENOMINATOR).gt(x)) {
+    throw Error(`Unsafe net transfer: X mismatch x=${x} deposited=${s.amountXDeposited} withdrawn=${s.actualAmountXWithdrawn} expected_dust=${dust}`);
+  }
+  const {initBinArrayInstructions, rebalancePositionInstruction: ix} = await pool.rebalancePosition(sim, new BN(0), owner, 0);
+  const last = ix.at(-1), coder = pool.program.coder.instruction;
+  const decoded = coder.decode(last.data);
+  if (initBinArrayInstructions.length || !last.programId.equals(pool.program.programId) || decoded?.name !== 'rebalanceLiquidity') {
+    throw Error('Unexpected rebalance instructions');
+  }
+  const limits = decoded.data.params;
+  limits.shrinkMode = 3; // NoShrinkBoth; SDK defaults to ShrinkBoth.
+  const add = limits.adds[0], remove = limits.removes[0];
+  if (limits.activeId !== b || limits.maxActiveBinSlippage !== 0 || limits.shouldClaimFee || limits.shouldClaimReward ||
+      !limits.maxDepositXAmount.isZero() || !limits.maxDepositYAmount.isZero() ||
+      !limits.minWithdrawXAmount.eq(dust) || !limits.minWithdrawYAmount.isZero() ||
+      limits.removes.length !== 1 || remove.minBinId !== b + 1 || remove.maxBinId !== max || remove.bps !== 10000 ||
+      limits.adds.length !== 1 || add.minDeltaId !== 1 || add.maxDeltaId !== max - b || add.bitFlag !== 0 ||
+      !add.x0.eq(deposit.x0) || !add.deltaX.eq(deposit.deltaX) || !add.deltaY.isZero() || !add.y0.isZero()) {
+    throw Error('Unsafe rebalance limits');
+  }
+  last.data = coder.encode(decoded.name, decoded.data);
+  // Add the bounded price to the instruction list before compiling the v0 message.
+  const draft = new Transaction().add(...ix);
+  const fees = await boundedDeployPriorityFeeObservations(() => rpc.getRecentPrioritizationFees({
+    lockedWritableAccounts: deployWritableAccountKeys(draft),
+  }));
+  const price = selectDeployPriorityFeeMicroLamports(fees);
+  applyDeployPriorityFee(draft, price);
+  const {tx, block, blockSlot, simulationSlot, refreshes} = await simulateFlip(rpc, owner, draft.instructions, initial.slot);
+  let minContextSlot = simulationSlot;
+  const verify = async () => {
+    const [fresh, height] = await Promise.all([
+      readFlipState(sdk, rpc, pool, key, p, b, minContextSlot), rpc.getBlockHeight({commitment: 'confirmed', minContextSlot}),
+    ]);
+    if (!fresh.account.equals(initial.account) || !fresh.x.eq(x) || fresh.d.positionBinData.some((bin, i) =>
+      bin.binId > b && bin.positionXAmount !== d.positionBinData[i].positionXAmount)) throw Error('Position or bin changed');
+    if (!Number.isSafeInteger(height) || height < 0 || height + MIN_REMAINING_BLOCKS > block.lastValidBlockHeight) {
+      throw Error('Flip blockhash near expiry');
+    }
+    minContextSlot = fresh.slot;
+    return {slot: fresh.slot, balance: fresh.balance, height};
+  };
+  return {
+    tx, block, amount: x.toString(), dust: dust.toString(), verify,
+    details: {original_dust_raw: original.toString(), x0_adjustment: offset, priority_fee_micro_lamports: price,
+      blockhash_slot: blockSlot, simulation_slot: simulationSlot, blockhash_refreshes: refreshes},
+  };
+}
+
+async function simulateFlip(rpc, owner, instructions, minContextSlot) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const {context, value: block} = await rpc.getLatestBlockhashAndContext({commitment: 'confirmed', minContextSlot});
+    if (!Number.isSafeInteger(context.slot) || context.slot < minContextSlot || !Number.isSafeInteger(block.lastValidBlockHeight)) {
+      throw Error('Flip blockhash invalid');
+    }
+    const tx = new VersionedTransaction(new TransactionMessage({
+      payerKey: owner, recentBlockhash: block.blockhash, instructions,
+    }).compileToV0Message());
+    if (tx.serialize().length > 1232 || tx.signatures.length !== 1) throw Error('Unsupported flip transaction');
+    let simulation;
+    try {
+      simulation = await rpc.simulateTransaction(tx, {sigVerify: false, commitment: 'confirmed', minContextSlot: context.slot});
+    } catch (e) {
+      if (attempt || !/blockhash ?not ?found|minimum context slot/i.test(e?.message)) throw e;
+    }
+    if (!attempt && (!simulation || simulation.value.err === 'BlockhashNotFound')) {
+      await delay(400); // Give the confirmed bank a slot to advance before requesting a new hash.
+      minContextSlot = context.slot + 1;
+      continue;
+    }
+    const {context: simContext, value} = simulation;
+    if (value.err !== null || !Number.isSafeInteger(simContext.slot) || simContext.slot < context.slot) {
+      throw Error(`Flip preflight ${JSON.stringify(value.err)}`);
+    }
+    return {tx, block, blockSlot: context.slot, simulationSlot: simContext.slot, refreshes: attempt};
+  }
 }

@@ -8,13 +8,14 @@ const scalableConnections = new WeakMap();
 const ACCOUNT_PAGE_LIMIT = 1000;
 const MAX_ACCOUNT_PAGES = 100;
 
-function connectionFor(url, commitment = "confirmed") {
+function connectionFor(url, commitment = "confirmed", disableRetryOnRateLimit = false) {
   const endpoint = String(url || "").trim();
   if (!endpoint) throw new Error("No primary RPC URL configured (set RPC_URL).");
-  const key = `${commitment}:${endpoint}`;
+  const key = `${commitment}:${disableRetryOnRateLimit}:${endpoint}`;
   if (!connections.has(key)) {
     const connection = new Connection(endpoint, {
       commitment,
+      disableRetryOnRateLimit,
       fetchMiddleware: (url, options, fetch) => {
         // Counts HTTP attempts, including transport retries, without retaining payloads.
         try {
@@ -42,6 +43,11 @@ function connectionFor(url, commitment = "confirmed") {
 
 export function getPrimaryRpcConnection() {
   return connectionFor(process.env.RPC_URL);
+}
+
+// web3 otherwise retries HTTP 429 internally, bypassing the per-send flip guards.
+export function getFlipRpcConnection() {
+  return connectionFor(process.env.RPC_URL, "confirmed", true);
 }
 
 export function getFallbackRpcConnection() {

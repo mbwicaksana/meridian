@@ -85,7 +85,8 @@ import {
   selectDeployPriorityFeeMicroLamports,
   withDeployRpcTimeout,
 } from "../deploy-transaction-reliability.js";
-import { getFallbackRpcConnection, getPrimaryRpcConnection, getProgramAccountsScalable, rpcRead, classifyRpcReadError, isRateLimitQuotaError } from "./rpc.js";
+import { getFallbackRpcConnection, getFlipRpcConnection, getPrimaryRpcConnection, getProgramAccountsScalable, rpcRead, classifyRpcReadError, isRateLimitQuotaError } from "./rpc.js";
+import { rpcUsageContext } from "./rpc-usage.js";
 
 // ─── Lazy SDK loader ───────────────────────────────────────────
 // @meteora-ag/dlmm → @coral-xyz/anchor uses CJS directory imports
@@ -141,7 +142,11 @@ function getConnection() {
 
 export async function monitorFlip(options){
   const {runFlip}=await import('./flip-live.js');
-  return runFlip({...options,rpc:getConnection(),wallet:getWallet(),reserve:config.management.gasReserve});
+  // Manual and reconciled closes also have durable markers, even outside the poller's lock.
+  return rpcUsageContext.run('flip_live', () => runFlip({
+    ...options, rpc: getFlipRpcConnection(), wallet: getWallet(), reserve: config.management.gasReserve,
+    canSubmit: () => !positionRecoveryAccountingConflict(options.p.position),
+  }));
 }
 
 function getFallbackConnection() {
