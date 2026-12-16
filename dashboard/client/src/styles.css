@@ -283,10 +283,54 @@ th[aria-sort="ascending"] .th-sort-mark, th[aria-sort="descending"] .th-sort-mar
 /* Keyboard-operable rows. */
 tr.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-/* Row identity stays readable while scrolling a wide table. */
-.sticky-identity table th:first-child, .sticky-identity table td:first-child { position: sticky; left: 0; z-index: 1; background: var(--paper); }
-.sticky-identity table thead th:first-child { z-index: 2; }
-.sticky-identity table tbody tr:hover td:first-child { background: var(--soft); }
+/* All ledger columns move together. Keep dates, prices and durations intact. */
+.trade-ledger { font-variant-numeric: tabular-nums; }
+.trade-ledger td { white-space: nowrap; }
+.trade-ledger td[data-column="pair"] strong { display: block; overflow: hidden; text-overflow: ellipsis; }
+.ledger-time { display: grid; gap: 4px; }
+.ledger-time span + span { color: var(--muted); font-size: 10px; }
+.trade-ledger .cell-stack .signed { display: flex; margin: 0; font-size: inherit; color: var(--body); }
+.trade-ledger .signed strong, .trade-ledger .signed .signed-mark { margin: 0; color: inherit; }
+
+@media (max-width: 767px) {
+  .trade-ledger .table-scroll { margin: 0; overflow: visible; }
+  .trade-ledger table, .trade-ledger thead, .trade-ledger tbody { display: block; }
+  .trade-ledger thead tr { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border-strong); }
+  .trade-ledger th { padding: 0; border: 0; }
+  .trade-ledger th:not([aria-sort]) { display: none; }
+  .trade-ledger th[data-column="pair"] { order: -1; }
+  .trade-ledger .th-sort { min-height: 40px; font-size: 10px; }
+  .trade-ledger th[aria-sort="ascending"], .trade-ledger th[aria-sort="descending"] { color: var(--ink); }
+  .trade-ledger tbody tr {
+    display: grid;
+    grid-template-columns: 36% 20% 16% 28%;
+    grid-template-areas: "pool pool result result" "deployed closed closed hold" "peak lowest lowest fees" "reason reason reason reason";
+    row-gap: 13px; padding: 18px 0; border-bottom: 1px solid var(--border-strong);
+  }
+  .trade-ledger tbody tr:last-child { border: 0; padding-bottom: 0; }
+  .trade-ledger td { display: block; min-width: 0; max-width: none; padding: 0; border: 0; font-size: 12px; }
+  .trade-ledger td::before { content: attr(data-label); display: block; margin-bottom: 5px; font-size: 9px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .trade-ledger td[data-column="pair"] { grid-area: pool; align-self: center; font-size: 16px; }
+  .trade-ledger td[data-column="pnl_pct"] { grid-area: result; text-align: right; font-size: 14px; }
+  .trade-ledger td:is([data-column="pair"], [data-column="pnl_pct"])::before { content: none; }
+  .trade-ledger td[data-column="deployed_at"] { grid-area: deployed; }
+  .trade-ledger td[data-column="recorded_at"] { grid-area: closed; }
+  .trade-ledger td[data-column="hold"] { grid-area: hold; text-align: right; }
+  .trade-ledger td[data-column="peak"] { grid-area: peak; }
+  .trade-ledger td[data-column="lowest"] { grid-area: lowest; }
+  .trade-ledger td[data-column="fees"] { grid-area: fees; text-align: right; white-space: normal; overflow-wrap: anywhere; }
+  .trade-ledger td[data-column="close"] { grid-area: reason; display: flex; align-items: baseline; gap: 8px; }
+  .trade-ledger td[data-column="close"]::before { margin: 0; }
+  .trade-ledger .truncate { max-width: none; font-size: 11px; }
+  .trade-ledger .cell-stack > span:not(.signed), .trade-ledger .ledger-time span + span { font-size: 11px; }
+  .trade-ledger td[data-column="pnl_pct"] .signed { justify-content: flex-end; }
+  .trade-ledger .sr-only { left: 0; }
+}
+
+@media (max-width: 359px) {
+  .trade-ledger td { font-size: 11px; }
+  .trade-ledger .ledger-time span + span { font-size: 10px; }
+}
 
 /* Gain and loss are not conveyed by colour alone. */
 .signed { display: inline-flex; align-items: baseline; gap: 4px; }

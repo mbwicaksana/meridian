@@ -137,6 +137,12 @@ export function PositionsPage() {
   return <div className="page"><PageHeader eyebrow="Capital in motion" title="Live positions" intro="Range health, accrued fees, and the precise persisted state of every open deployment." /><InventoryGuardStatus />{query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <><div className="position-metric-grid"><Metric label="Total Unrealized P&L" value={usd(totalUnrealized)} tone={Number(totalUnrealized) >= 0 ? "positive" : "negative"} note="Current P&L across open positions" /><Metric label="Total Peak Unrealized P&L" value={usd(totalPeak)} tone={Number(totalPeak) >= 0 ? "positive" : "negative"} note="Sum of each position's confirmed peak" /><Metric label="Total Lowest Unrealized P&L" value={usd(totalLowest)} tone={Number(totalLowest) >= 0 ? "positive" : "negative"} note="Sum of each position's confirmed low" /></div><Panel title={`${query.data?.rows.length ?? 0} active deployments`} kicker="Persisted registry"><DataTable rows={query.data?.rows ?? []} columns={positionColumns} onRowClick={setSelected} empty="The live book is clear" headerHints={positionHeaderHints} /></Panel></>}{selected && <Drawer title={pairValue(selected)} eyebrow="Position detail" onClose={() => setSelected(null)}><DetailList record={selected} /><h3>Range and guard evidence</h3><JsonEvidence value={find(selected, "guard", "range", "bin_range", "evidence") ?? selected} /></Drawer>}</div>;
 }
 
+function ledgerTime(value: unknown) {
+  const formatted = dateTime(value);
+  const [day, clock] = formatted.split(", ");
+  return clock ? <div className="ledger-time"><span>{day}</span><span>{clock}</span></div> : formatted;
+}
+
 export function TradesPage() {
   const [filters, setFilters] = useState({ search: "", outcome: "", from: "", to: "" });
   const [sort, setSort] = useState<{ column: string; direction: SortDirection }>({ column: "recorded_at", direction: "desc" });
@@ -156,8 +162,8 @@ export function TradesPage() {
   const total = Number(query.data?.record.total ?? 0);
   useEffect(() => setOffset(0), [filters, sort]);
   const columns: ColumnDef<RecordValue>[] = [
-    { id: "deployed_at", header: "Deployed", cell: ({ row }) => dateTime(find(row.original, "deployed_at", "opened_at")) },
-    { id: "recorded_at", header: "Closed", cell: ({ row }) => dateTime(find(row.original, "recorded_at", "closed_at", "settled_at", "timestamp")) },
+    { id: "deployed_at", header: "Deployed", cell: ({ row }) => ledgerTime(find(row.original, "deployed_at", "opened_at")) },
+    { id: "recorded_at", header: "Closed", cell: ({ row }) => ledgerTime(find(row.original, "recorded_at", "closed_at", "settled_at", "timestamp")) },
     { id: "hold", header: "Hold", cell: ({ row }) => { const minutes = Number(nestedFind(row.original, "minutes_held")); if (Number.isFinite(minutes)) return text(minutes >= 60 ? `${Math.floor(minutes / 60)}h ${Math.round(minutes % 60)}m` : `${Math.round(minutes)}m`); const d = new Date(String(find(row.original, "deployed_at", "opened_at") ?? "")).getTime(); const c = new Date(String(find(row.original, "recorded_at", "closed_at", "settled_at", "timestamp") ?? "")).getTime(); if (!Number.isFinite(d) || !Number.isFinite(c) || c < d) return text(null); const mins = Math.round((c - d) / 60000); return text(mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`); } },
     { id: "pair", header: "Pool", cell: ({ row }) => <strong>{pairValue(row.original)}</strong> },
     { id: "pnl_pct", header: "Result", cell: ({ row }) => <div className="cell-stack"><Signed value={pnlValue(row.original)}><strong>{pct(pnlValue(row.original))}</strong></Signed><span>{usd(find(row.original, "pnl_usd"))}</span></div> },
@@ -174,7 +180,11 @@ export function TradesPage() {
   };
   return <div className="page"><PageHeader eyebrow="Auditable execution" title="Trade history" intro="Filter the settled ledger, then inspect what the agent knew at deployment, what fired at close, and what settlement proved." />
     <Panel title="Find a trade" kicker="Rich filters"><div className="filters trade-filters"><label><span>Pool or position</span><input value={filters.search} onChange={(e) => setFilters({ ...filters, search: e.target.value })} placeholder="Name or address" title="Search by pool name or position address" /></label><label><span>Outcome</span><select value={filters.outcome} onChange={(e) => setFilters({ ...filters, outcome: e.target.value })} title="Filter by close outcome"><option value="">All outcomes</option>{outcomes.map(([code, count]) => <option key={code} value={code}>{humanizeCode(code)} ({number(count, 0)})</option>)}</select></label><label><span>From</span><input type="date" value={filters.from} onChange={(e) => setFilters({ ...filters, from: e.target.value })} title="Start date, inclusive" /></label><label><span>To</span><input type="date" value={filters.to} onChange={(e) => setFilters({ ...filters, to: e.target.value })} title="End date, inclusive" /></label></div></Panel>
-    {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <Panel title={`${total.toLocaleString()} ledger entries`} kicker={total ? `Showing ${offset + 1}-${Math.min(offset + limit, total)}` : "No matching records"} action={<div className="button-row"><button className="button secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>Previous</button><button className="button secondary" disabled={offset + limit >= total} onClick={() => setOffset(offset + limit)}>Next</button></div>}><DataTable rows={query.data?.rows ?? []} columns={columns} onRowClick={setSelected} empty="No trades match these filters" headerHints={headerHints} caption="Settled trade ledger with post-close estimate comparison" stickyFirstColumn serverSort={{ sortable: ["recorded_at", "pnl_pct", "pnl_usd", "pair"], active: sort.column, direction: sort.direction, onChange: (column, direction) => setSort({ column, direction }) }} /></Panel>}
+    {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <Panel title={`${total.toLocaleString()} ledger entries`} kicker={total ? `Showing ${offset + 1}-${Math.min(offset + limit, total)}` : "No matching records"} action={<div className="button-row"><button className="button secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>Previous</button><button className="button secondary" disabled={offset + limit >= total} onClick={() => setOffset(offset + limit)}>Next</button></div>}>
+      <div className="trade-ledger">
+        <DataTable rows={query.data?.rows ?? []} columns={columns} onRowClick={setSelected} empty="No trades match these filters" headerHints={headerHints} caption="Settled trade ledger" serverSort={{ sortable: ["recorded_at", "pnl_pct", "pnl_usd", "pair"], active: sort.column, direction: sort.direction, onChange: (column, direction) => setSort({ column, direction }) }} />
+      </div>
+    </Panel>}
     {selected && <TradeDrawer trade={selected} onClose={() => setSelected(null)} />}</div>;
 }
 

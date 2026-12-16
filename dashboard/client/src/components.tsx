@@ -168,14 +168,13 @@ export interface ServerSort {
  * `serverSort` drives server-side ordering; `clientSort` enables local ordering
  * for views whose data is not paginated by the server.
  */
-export function DataTable({ rows, columns, onRowClick, empty, headerHints, caption, stickyFirstColumn = false, serverSort, clientSort = false }: {
+export function DataTable({ rows, columns, onRowClick, empty, headerHints, caption, serverSort, clientSort = false }: {
   rows: RecordValue[];
   columns: ColumnDef<RecordValue>[];
   onRowClick?: (row: RecordValue) => void;
   empty?: string;
   headerHints?: Record<string, string>;
   caption?: string;
-  stickyFirstColumn?: boolean;
   serverSort?: ServerSort;
   clientSort?: boolean;
 }) {
@@ -207,9 +206,8 @@ export function DataTable({ rows, columns, onRowClick, empty, headerHints, capti
     }
     if (clientSort) table.getColumn(columnId)?.toggleSorting();
   };
-  const className = ["table-scroll", stickyFirstColumn ? "sticky-identity" : ""].filter(Boolean).join(" ");
   return (
-    <div className={className}>
+    <div className="table-scroll">
       <table>
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
@@ -221,7 +219,7 @@ export function DataTable({ rows, columns, onRowClick, empty, headerHints, capti
                 const hint = headerHints?.[header.column.id];
                 const label = header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext());
                 return (
-                  <th key={header.id} scope="col" title={hint} aria-sort={interactive ? sortState : undefined}>
+                  <th key={header.id} scope="col" data-column={header.column.id} title={hint} aria-sort={interactive ? sortState : undefined}>
                     {interactive
                       ? <button type="button" className="th-sort" onClick={() => toggle(header.column.id)}>{label}<span aria-hidden="true" className="th-sort-mark">{sortState === "ascending" ? "▲" : sortState === "descending" ? "▼" : "↕"}</span></button>
                       : label}
@@ -246,7 +244,12 @@ export function DataTable({ rows, columns, onRowClick, empty, headerHints, capti
               tabIndex={onRowClick ? 0 : undefined}
               role={onRowClick ? "button" : undefined}
             >
-              {row.getVisibleCells().map((cell) => <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>)}
+              {row.getVisibleCells().map((cell) => (
+                <td key={cell.id} data-column={cell.column.id}
+                  data-label={typeof cell.column.columnDef.header === "string" ? cell.column.columnDef.header : undefined}>
+                  {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                </td>
+              ))}
             </tr>
           ))}
         </tbody>
