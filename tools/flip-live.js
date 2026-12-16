@@ -9,9 +9,35 @@ import {
   selectDeployPriorityFeeMicroLamports, withDeployRpcTimeout,
 } from '../deploy-transaction-reliability.js';
 
-const FLIP_SEND_DELAYS_MS = [0, 2000, 4000];
+// Relative delays. The original observation's 15s deadline still bounds every send.
+const FLIP_SEND_DELAYS_MS = [0, 800, 1200, 2000, 3000];
+const SLOT_RETRY_DELAYS_MS = [250, 450, 800];
 const MIN_REMAINING_BLOCKS = 20;
 const DUST_DENOMINATOR = 1_000_000;
+
+function bankBehind(error) {
+  // web3.js strips the JSON-RPC code from simulateTransaction errors.
+  return Number(error?.code) === -32016 || /minimum context slot/i.test(error?.message ?? '');
+}
+
+// A load-balanced endpoint may route consecutive confirmed reads to different
+// banks. Wait for the slower bank instead of chasing a newer slot or lowering it.
+// Only unsigned simulations and reads go here, never a transaction broadcast.
+async function retrySlot(stage, request, retry) {
+  for (let round = 0; ; round++) {
+    try {
+      return await request();
+    } catch (error) {
+      if (!bankBehind(error)) throw error;
+      if (round >= SLOT_RETRY_DELAYS_MS.length) {
+        throw Object.assign(new Error('Minimum context slot not reached'), {code: -32016, flipStage: stage});
+      }
+      await retry.sleep(SLOT_RETRY_DELAYS_MS[round]);
+      if (!retry.valid()) throw Object.assign(new Error('Flip observation superseded'), {code: 'flip_superseded'});
+      retry.counts[stage] = (retry.counts[stage] ?? 0) + 1;
+    }
+  }
+}
 
 export function eligible(p,t,c,stop,anchor,count){
   const cap=p?.filter_snapshot?.observed?.market_cap,age=p?.token_age_hours_at_deploy;
@@ -41,7 +67,7 @@ export async function resolvePending(rpc,row){
 }
 
 let db;
-const busy=new Set(),next=new Map();
+const busy=new Map(),next=new Map();
 let syncing=false;
 export async function reconcileFlips(rpc,root,notify,onError,store=db??=openJournal()){
   if(syncing)return;
@@ -56,7 +82,10 @@ export async function reconcileFlips(rpc,root,notify,onError,store=db??=openJour
           if(row.state==='pending')continue;
           const changed=store.prepare("UPDATE attempts SET state=?,resolved=? WHERE sig=? AND state='pending'").run(row.state,new Date().toISOString(),row.sig);
           if(!changed.changes)continue;
-          if(row.state!=='done')next.set(row.id,Date.now()+60000);
+          if(row.state==='failed')next.set(row.id,Date.now()+60000);
+          // Expiry already required a finalized height margin and two status
+          // checks plus transaction history. Allow a fresh eligible tick now.
+          else next.delete(row.id);
           notify(`Flip #${row.seq} ${row.state} · ${row.id.split(':')[0]} · bin ${row.bin} · ${row.sig}`);
         }
         if(row.state!=='expired')await collectReceipt(store,rpc,row);
@@ -68,21 +97,55 @@ export async function reconcileFlips(rpc,root,notify,onError,store=db??=openJour
 export function recordFlipTick(p,t,c){
   if(p&&!p.closed&&c?.mode==='live')observe(db??=openJournal(),p,t,c);
 }
-export async function runFlip({rpc, wallet, p, t, c, stop, current, reserve, canSubmit, store, sleep = delay}) {
+// Coalesce overlapping polls by position lifecycle. A moved bin must get a new
+// plan from its own validated observation, never a retargeted old transaction.
+export async function runFlip(options) {
+  const {p, t} = options;
   const id = p.position + ':' + p.deployed_at;
-  if (busy.has(id) || Date.now() < next.get(id) || process.env.DRY_RUN === 'true' ||
-      wallet.publicKey.toString() !== p.owner_wallet || !Number.isFinite(reserve) || reserve < 0) return;
-  busy.add(id);
+  const at = Date.parse(t.source_observed_at);
+  if (!Number.isFinite(at) || at > Date.now() || Date.now() < next.get(id)) return;
+  const running = busy.get(id);
+  if (running) {
+    if (at > running.at && !running.signed) {
+      running.at = at;
+      running.latest = options;
+    }
+    return;
+  }
+  const work = {at, latest: options, signed: false};
+  busy.set(id, work);
+  try {
+    while (work.latest && !work.signed) {
+      const tick = work.latest;
+      work.latest = null;
+      try {
+        await executeFlip(id, work, tick);
+      } catch (error) {
+        // The failed preparation has already been journaled. Only drain a
+        // newer poll immediately for a bin change or a transient bank lag.
+        if (!work.latest || work.signed || (!bankBehind(error) && error?.message !== 'Position or bin changed')) throw error;
+      }
+    }
+  } finally {
+    busy.delete(id);
+  }
+}
+
+async function executeFlip(id, work, {rpc, wallet, p, t, c, stop, current, reserve, canSubmit, store, sleep = delay}) {
+  if (process.env.DRY_RUN === 'true' || wallet.publicKey.toString() !== p.owner_wallet ||
+      !Number.isFinite(reserve) || reserve < 0) return;
   let stage = 'journal', signature;
+  let inFlight = true;
   try {
     store ??= (db ??= openJournal());
     const row = store.prepare("SELECT * FROM attempts WHERE id=? AND state IN ('pending','done') ORDER BY seq DESC LIMIT 1").get(id);
     if (row?.state === 'pending') return;
     const n = row?.seq ?? 0, anchor = row?.bin ?? p.bin_range?.max;
-    const valid = () => process.env.DRY_RUN !== 'true' && eligible(p,t,c,stop,anchor,n) && current() === true;
+    const valid = () => inFlight && (!work.latest || work.latest.t.active_bin === t.active_bin) &&
+      process.env.DRY_RUN !== 'true' && eligible(p,t,c,stop,anchor,n) && current() === true;
     if (!valid()) return;
     stage = 'prepare';
-    const {tx,block,amount,dust,verify,details} = await withDeployRpcTimeout(() => prepareFlip(rpc,p,t.active_bin), {
+    const {tx,block,amount,dust,verify,details} = await withDeployRpcTimeout(() => prepareFlip(rpc,p,t.active_bin,{valid,sleep}), {
       message: 'Flip preparation timeout',
     });
     if (!valid()) return;
@@ -100,26 +163,29 @@ export async function runFlip({rpc, wallet, p, t, c, stop, current, reserve, can
     store.prepare("INSERT INTO attempts(id,seq,bin,sig,expiry,state,amount,dust,created,evidence) VALUES(?,?,?,?,?,'pending',?,?,?,?)")
       .run(id, n + 1, t.active_bin, sig, block.lastValidBlockHeight, amount, dust, Date.now(), JSON.stringify(evidence));
     signature = sig;
+    work.signed = true;
     await broadcastFlip({rpc,raw,sig,proof,store,evidence,valid,recheck,authorized,sleep});
   } catch (e) {
+    if (e?.code === 'flip_superseded') return;
     const reason = flipError(e);
-    // Re-evaluate a moved bin from the next tick; never re-anchor a signed transaction.
-    if (reason !== 'Position or bin changed') next.set(id, Date.now() + 15000);
+    // A newer observation can supersede a lagging bank or a moved bin. Do not
+    // suppress the next five polls. Other failures retain the 15s backoff.
+    if (!signature && reason !== 'Position or bin changed' && !bankBehind(e)) next.set(id, Date.now() + 15000);
     if (signature) store.prepare('UPDATE attempts SET send_error=? WHERE sig=?').run(reason,signature);
-    else if (stage === 'prepare') store.prepare('INSERT INTO flip_errors VALUES(?,?,?,?,?)').run(id,Date.now(),stage,reason,t.active_bin);
+    else if (stage === 'prepare') store.prepare('INSERT INTO flip_errors VALUES(?,?,?,?,?)').run(id,Date.now(),e?.flipStage ?? stage,reason,t.active_bin);
     throw e;
   } finally {
-    busy.delete(id);
+    inFlight = false;
   }
 }
 
 export function flipError(e) {
   const message = String(e?.message ?? '');
+  if (bankBehind(e)) return 'context_slot_behind';
   if (/^(Position or bin changed|Invalid ask inventory|Unsafe net transfer|Unexpected rebalance instructions|Unsafe rebalance limits|Unsupported flip transaction|Flip preflight|Flip signature mismatch|Flip (?:send|verification|status|preparation) timeout|Flip blockhash)/.test(message)) return message.slice(0,250);
   if (/blockhash ?not ?found/i.test(message)) return 'BlockhashNotFound';
-  if (/minimum context slot/i.test(message)) return 'context_slot_behind';
   if (/simulation failed/i.test(message)) return 'simulation_failed';
-  if (/429|rate limit/i.test(message)) return 'rate_limited';
+  if (Number(e?.code) === 429 || /429|rate limit/i.test(message)) return 'rate_limited';
   return String(e?.code ?? e?.name ?? 'Error');
 }
 
@@ -154,8 +220,8 @@ async function broadcastFlip({rpc, raw, sig, proof, store, evidence, valid, rech
       event.outcome = flipError(e);
       // web3 labels even a lagging RPC bank as a simulation failure. Never
       // rebuild after signing; only the original bytes can go to a fresher bank.
-      const bankBehind = event.outcome === 'BlockhashNotFound' || event.outcome === 'context_slot_behind';
-      if ((!bankBehind && /signature mismatch|simulation failed|preflight/i.test(message)) || round === FLIP_SEND_DELAYS_MS.length - 1) throw e;
+      const lagging = event.outcome === 'BlockhashNotFound' || event.outcome === 'context_slot_behind';
+      if (event.outcome === 'rate_limited' || (!lagging && /signature mismatch|simulation failed|preflight/i.test(message)) || round === FLIP_SEND_DELAYS_MS.length - 1) throw e;
     } finally {
       store.prepare('UPDATE attempts SET evidence=? WHERE sig=?').run(JSON.stringify(evidence),sig);
     }
@@ -224,7 +290,8 @@ async function readFlipState(sdk, rpc, pool, key, p, b, minContextSlot) {
   return {d, x, account: account.data, slot: context.slot, balance: wallet.lamports};
 }
 
-export async function prepareFlip(rpc, p, b) {
+export async function prepareFlip(rpc, p, b, {valid = () => true, sleep = delay} = {}) {
+  const retry = {valid, sleep, counts: {}};
   const sdk = await import('@meteora-ag/dlmm');
   const owner = new PublicKey(p.owner_wallet), key = new PublicKey(p.position);
   const pool = await sdk.default.create(rpc, new PublicKey(p.pool), {skipSolWrappingOperation: true});
@@ -274,12 +341,23 @@ export async function prepareFlip(rpc, p, b) {
   }));
   const price = selectDeployPriorityFeeMicroLamports(fees);
   applyDeployPriorityFee(draft, price);
-  const {tx, block, blockSlot, simulationSlot, refreshes} = await simulateFlip(rpc, owner, draft.instructions, initial.slot);
+  const {tx, block, blockSlot, simulationSlot, refreshes} = await simulateFlip(rpc, owner, draft.instructions, initial.slot, retry);
   let minContextSlot = simulationSlot;
   const verify = async () => {
-    const [fresh, height] = await Promise.all([
-      readFlipState(sdk, rpc, pool, key, p, b, minContextSlot), rpc.getBlockHeight({commitment: 'confirmed', minContextSlot}),
-    ]);
+    let floor = minContextSlot;
+    // Recheck inventory as well if the height call needed time to catch up.
+    const [fresh, height] = await retrySlot('verify', async () => {
+      const [state, height] = await Promise.allSettled([
+        readFlipState(sdk, rpc, pool, key, p, b, floor), rpc.getBlockHeight({commitment: 'confirmed', minContextSlot: floor}),
+      ]);
+      for (const read of [state, height]) {
+        if (read.status === 'rejected' && !bankBehind(read.reason)) throw read.reason;
+      }
+      if (state.status === 'rejected') throw state.reason;
+      floor = state.value.slot;
+      if (height.status === 'rejected') throw height.reason;
+      return [state.value, height.value];
+    }, retry);
     if (!fresh.account.equals(initial.account) || !fresh.x.eq(x) || fresh.d.positionBinData.some((bin, i) =>
       bin.binId > b && bin.positionXAmount !== d.positionBinData[i].positionXAmount)) throw Error('Position or bin changed');
     if (!Number.isSafeInteger(height) || height < 0 || height + MIN_REMAINING_BLOCKS > block.lastValidBlockHeight) {
@@ -291,13 +369,14 @@ export async function prepareFlip(rpc, p, b) {
   return {
     tx, block, amount: x.toString(), dust: dust.toString(), verify,
     details: {original_dust_raw: original.toString(), x0_adjustment: offset, priority_fee_micro_lamports: price,
-      blockhash_slot: blockSlot, simulation_slot: simulationSlot, blockhash_refreshes: refreshes},
+      blockhash_slot: blockSlot, simulation_slot: simulationSlot, blockhash_refreshes: refreshes, slot_retries: retry.counts},
   };
 }
 
-async function simulateFlip(rpc, owner, instructions, minContextSlot) {
+async function simulateFlip(rpc, owner, instructions, minContextSlot, retry) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const {context, value: block} = await rpc.getLatestBlockhashAndContext({commitment: 'confirmed', minContextSlot});
+    const {context, value: block} = await retrySlot('blockhash',
+      () => rpc.getLatestBlockhashAndContext({commitment: 'confirmed', minContextSlot}), retry);
     if (!Number.isSafeInteger(context.slot) || context.slot < minContextSlot || !Number.isSafeInteger(block.lastValidBlockHeight)) {
       throw Error('Flip blockhash invalid');
     }
@@ -307,12 +386,14 @@ async function simulateFlip(rpc, owner, instructions, minContextSlot) {
     if (tx.serialize().length > 1232 || tx.signatures.length !== 1) throw Error('Unsupported flip transaction');
     let simulation;
     try {
-      simulation = await rpc.simulateTransaction(tx, {sigVerify: false, commitment: 'confirmed', minContextSlot: context.slot});
+      simulation = await retrySlot('simulate', () => rpc.simulateTransaction(tx,
+        {sigVerify: false, commitment: 'confirmed', minContextSlot: context.slot}), retry);
     } catch (e) {
-      if (attempt || !/blockhash ?not ?found|minimum context slot/i.test(e?.message)) throw e;
+      if (attempt || !/blockhash ?not ?found/i.test(e?.message)) throw e;
     }
     if (!attempt && (!simulation || simulation.value.err === 'BlockhashNotFound')) {
-      await delay(400); // Give the confirmed bank a slot to advance before requesting a new hash.
+      await retry.sleep(400); // Only an actually missing hash justifies a refresh.
+      if (!retry.valid()) throw Object.assign(new Error('Flip observation superseded'), {code: 'flip_superseded'});
       minContextSlot = context.slot + 1;
       continue;
     }

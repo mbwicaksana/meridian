@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import BN from 'bn.js';
 import bs58 from 'bs58';
 import {
@@ -12,7 +15,7 @@ import {
   getBinArrayKeysCoverage, getBinFromBinArray,
 } from '@meteora-ag/dlmm';
 import {openJournal} from '../tools/flip-audit.js';
-import {prepareFlip, runFlip} from '../tools/flip-live.js';
+import {prepareFlip, reconcileFlips, runFlip} from '../tools/flip-live.js';
 
 // Real SDK account decoding, bid/ask math, instruction encoding and signing. No network or live keys.
 const program = createProgram(new Connection('http://127.0.0.1:8899'));
@@ -132,7 +135,7 @@ test('one journal entry precedes bounded, byte-identical sends even after a lost
   assert.equal(rows.length, 1);
   assert.equal(rows[0].state, 'pending');
   assert.equal(blocks.length, 1);
-  assert.equal(sends.length, 3);
+  assert.equal(sends.length, 5);
   for (const sent of sends) {
     assert.equal(sent.pending, 'pending');
     assert.equal(sent.sig, rows[0].sig);
@@ -144,7 +147,179 @@ test('one journal entry precedes bounded, byte-identical sends even after a lost
   assert.equal(evidence.x0_adjustment, 0);
   assert.equal(rows[0].dust, '6566');
   assert.equal(evidence.priority_fee_micro_lamports, 5000);
-  assert.deepEqual(evidence.broadcasts.map(v => v.outcome), ['Error', 'accepted', 'accepted']);
+  assert.deepEqual(evidence.broadcasts.map(v => v.outcome), ['Error', 'accepted', 'accepted', 'accepted', 'accepted']);
+});
+
+const behind = () => Object.assign(Error('lagging confirmed bank'), {code: -32016});
+const processed = async () => ({value: [{confirmationStatus: 'processed', err: null}]});
+
+test('slot lag keeps the same unsigned transaction, hash and floor; retries are audited', async ctx => {
+  const {rpc, options, sends, blocks, store} = fixture(ctx);
+  const simulate = rpc.simulateTransaction, seen = [];
+  rpc.simulateTransaction = async (tx, opts) => {
+    if (!opts.replaceRecentBlockhash) {
+      seen.push({bytes: tx.serialize(), floor: opts.minContextSlot});
+      if (seen.length === 1) throw Error('failed to simulate transaction: Minimum context slot has not been reached');
+      if (seen.length === 2) throw behind();
+    }
+    return simulate(tx, opts);
+  };
+  rpc.getSignatureStatuses = processed;
+  await runFlip(options);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(seen.map(v => v.floor), [101,101,101]);
+  for (const v of seen) assert.deepEqual(v.bytes, seen[0].bytes);
+  assert.equal(sends.length, 1);
+  const evidence = JSON.parse(store.prepare('SELECT evidence FROM attempts').get().evidence);
+  assert.equal(evidence.slot_retries.simulate, 2);
+  assert.equal(evidence.blockhash_refreshes, 0);
+});
+
+test('a slow blockhash and lagging height recover without regressing account context', async ctx => {
+  const {rpc, options, sends, store} = fixture(ctx);
+  const block = rpc.getLatestBlockhashAndContext, read = rpc.getMultipleAccountsInfoAndContext;
+  const floors = [], heights = [];
+  rpc.getLatestBlockhashAndContext = async opts => {
+    floors.push(opts.minContextSlot);
+    if (floors.length === 1) throw behind();
+    return block(opts);
+  };
+  rpc.getMultipleAccountsInfoAndContext = async (keys,opts) => {
+    const r = await read(keys,opts);
+    if (opts.minContextSlot) r.context.slot++;
+    return r;
+  };
+  rpc.getBlockHeight = async opts => {
+    heights.push(opts.minContextSlot);
+    if (heights.length === 1) throw behind();
+    return 120;
+  };
+  rpc.getSignatureStatuses = processed;
+  await runFlip(options);
+  assert.deepEqual(floors, [100,100]);
+  assert.deepEqual(heights, [103,104]);
+  assert.equal(sends[0].options.minContextSlot, 105);
+  assert.deepEqual(JSON.parse(store.prepare('SELECT evidence FROM attempts').get().evidence).slot_retries, {blockhash:1, verify:1});
+});
+
+test('persistent lag stops unsigned; a new poll can immediately prepare again', async ctx => {
+  const {rpc, options, sends, store, blocks} = fixture(ctx);
+  const simulate = rpc.simulateTransaction;
+  let tries = 0;
+  rpc.simulateTransaction = async (tx, opts) => {
+    if (!opts.replaceRecentBlockhash) { tries++; throw behind(); }
+    return simulate(tx,opts);
+  };
+  await assert.rejects(runFlip(options), {code: -32016});
+  assert.equal(tries, 4);
+  assert.equal(blocks.length, 1);
+  assert.equal(sends.length, 0);
+  assert.equal(store.prepare('SELECT COUNT(*) n FROM attempts').get().n, 0);
+  assert.equal(store.prepare('SELECT stage FROM flip_errors').get().stage, 'simulate');
+  rpc.simulateTransaction = simulate;
+  rpc.getSignatureStatuses = processed;
+  options.t.source_observed_at = new Date().toISOString();
+  await runFlip(options);
+  assert.equal(sends.length, 1);
+});
+
+test('an overlapping poll replaces the unsigned plan only with the newest eligible bin', async ctx => {
+  const {rpc, options, sends, store, setBin} = fixture(ctx);
+  const simulate = rpc.simulateTransaction;
+  options.t.source_observed_at = new Date(Date.now() - 5000).toISOString();
+  rpc.getSignatureStatuses = processed;
+  let moved = false;
+  rpc.simulateTransaction = async (tx, opts) => {
+    if (!opts.replaceRecentBlockhash && !moved) {
+      moved = true;
+      setBin(-543);
+      for (const [bin, age] of [[-542,3000],[-543,1000],[-544,2000]]) {
+        await runFlip({...options,t:{...options.t,active_bin:bin,source_observed_at:new Date(Date.now()-age).toISOString()}});
+      }
+      throw behind();
+    }
+    return simulate(tx,opts);
+  };
+  await runFlip(options);
+  assert.equal(sends.length, 1);
+  const [attempt] = store.prepare('SELECT bin,seq,evidence FROM attempts').all();
+  assert.equal(attempt.bin,-543);
+  assert.equal(attempt.seq,1);
+  assert.equal(JSON.parse(attempt.evidence).from,-542);
+  const ix = TransactionMessage.decompile(VersionedTransaction.deserialize(sends[0].bytes).message).instructions.at(-1);
+  assert.equal(program.coder.instruction.decode(ix.data).data.params.activeId,-543);
+});
+
+test('a newer poll after signing cannot replace a pending signature even if the bin moves', async ctx => {
+  const {rpc, options, sends, store, setBin, guards} = fixture(ctx);
+  const send = rpc.sendRawTransaction;
+  options.t.source_observed_at = new Date(Date.now()-2000).toISOString();
+  rpc.sendRawTransaction = async (...args) => {
+    const sig = await send(...args);
+    setBin(-543);
+    guards.live = false;
+    await runFlip({...options, current:()=>true, t:{...options.t,active_bin:-543,source_observed_at:new Date().toISOString()}});
+    return sig;
+  };
+  await runFlip(options);
+  assert.equal(sends.length,1);
+  assert.equal(store.prepare('SELECT count(*) n FROM attempts').get().n,1);
+  assert.equal(store.prepare('SELECT sig FROM attempts').get().sig,sends[0].sig);
+});
+
+test('send throttling does not spin or replace the journaled transaction', async ctx => {
+  const {rpc, options, sends, store} = fixture(ctx);
+  const send = rpc.sendRawTransaction;
+  rpc.sendRawTransaction = async (...args) => {
+    await send(...args);
+    throw Object.assign(Error('provider throttled'), {code:429});
+  };
+  await assert.rejects(runFlip(options), {code:429});
+  await runFlip(options);
+  assert.equal(sends.length,1);
+  assert.equal(store.prepare('SELECT send_error FROM attempts').get().send_error,'rate_limited');
+});
+
+test('exit, moved bin or changed inventory during catch-up cannot authorize signing', async ctx => {
+  for (const change of [f => {f.guards.live = false;}, f => f.setBin(-542), f => f.setX('30605690971')]) {
+    const f = fixture(ctx);
+    const read = f.rpc.getMultipleAccountsInfoAndContext;
+    let stale = true;
+    f.rpc.getMultipleAccountsInfoAndContext = async (keys,opts) => {
+      if (opts.minContextSlot && stale) { stale = false; throw behind(); }
+      return read(keys,opts);
+    };
+    f.options.sleep = async () => change(f);
+    await runFlip(f.options).catch(error => assert.match(error.message, /Position or bin changed/));
+    assert.equal(stale,false);
+    assert.equal(f.sends.length,0);
+    assert.equal(f.store.prepare('SELECT COUNT(*) n FROM attempts').get().n, 0);
+  }
+});
+
+test('expired attempts unlock the same sequence only after final history checks; confirmed-unfinalized stays pending', async ctx => {
+  const {rpc, options, store, sends} = fixture(ctx);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'flip-expired-'));
+  ctx.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  const reconcile = () => reconcileFlips(rpc,root,()=>{},assert.fail,store);
+  rpc.getSignatureStatuses = processed;
+  await runFlip(options);
+  await reconcile();
+  await runFlip(options);
+  assert.equal(sends.length, 1);
+  const height = rpc.getBlockHeight;
+  rpc.getSignatureStatuses = async () => ({value: [null]});
+  rpc.getBlockHeight = async () => 283;
+  rpc.getTransaction = async () => null;
+  await reconcile();
+  assert.equal(store.prepare('SELECT state FROM attempts').get().state,'expired');
+  rpc.getBlockHeight = height;
+  rpc.getSignatureStatuses = processed;
+  options.t.source_observed_at = new Date().toISOString();
+  await runFlip(options);
+  assert.equal(sends.length, 2);
+  assert.notEqual(sends[0].sig, sends[1].sig);
+  assert.deepEqual(store.prepare('SELECT seq FROM attempts ORDER BY rowid').all().map(r => r.seq), [1,1]);
 });
 
 test('a missing pre-sign blockhash is refreshed once and the retry simulates before signing', async ctx => {
