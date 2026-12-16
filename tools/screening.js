@@ -1,5 +1,6 @@
 import { config } from "../config.js";
 import { ceilOrganicScore } from "../organic-score.js";
+import { feePriority, poolEntryBlock, poolGuardsEnabled, poolEntryMetrics } from "../pool-entry-policy.js";
 import { isBlacklisted } from "../token-blacklist.js";
 import { isDevBlocked, getBlockedDevs } from "../dev-blocklist.js";
 import { log } from "../logger.js";
@@ -51,6 +52,11 @@ function scoreCandidate(pool) {
   const volume = Number(pool.volume_window || 0);
   const holders = Number(pool.holders || 0);
   return feeTvl * 1000 + organic * 10 + volume / 100 + holders / 100;
+}
+
+function compareCandidates(a, b) {
+  return feePriority(b.fee_active_tvl_ratio, config.screening) - feePriority(a.fee_active_tvl_ratio, config.screening)
+    || scoreCandidate(b) - scoreCandidate(a);
 }
 
 export function degenScore(pool, targets = {}) {
@@ -346,7 +352,7 @@ async function findRivalPool(mint, signal) {
 
 async function enrichPvpRisk(pools, signal) {
   const shortlist = [...pools]
-    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
+    .sort(compareCandidates)
     .slice(0, PVP_SHORTLIST_LIMIT);
 
   if (shortlist.length === 0) return;
@@ -412,6 +418,7 @@ export async function discoverPools({
   page_size = 50,
 } = {}) {
   const s = config.screening;
+  const timeframe = poolGuardsEnabled(s) ? "30m" : s.timeframe;
   const filters = [
     "base_token_has_critical_warnings=false",
     "quote_token_has_critical_warnings=false",
@@ -439,13 +446,13 @@ export async function discoverPools({
   const data = await fetchPoolDiscoveryPage({
     page_size,
     filters,
-    timeframe: s.timeframe,
+    timeframe,
     category: s.category,
   });
 
   let rawPools = Array.isArray(data.data) ? data.data : [];
 
-  rawPools = await applyVolatilityTimeframe(rawPools, s.timeframe);
+  rawPools = await applyVolatilityTimeframe(rawPools, timeframe);
 
   const filteredExamples = [];
   const thresholdedRawPools = rawPools.filter((pool) => {
@@ -455,7 +462,7 @@ export async function discoverPools({
     return false;
   });
 
-  const condensed = thresholdedRawPools.map((pool) => condensePool(pool, s.timeframe));
+  const condensed = thresholdedRawPools.map((pool) => condensePool(pool, timeframe));
 
   // Hard-filter blacklisted tokens and blocked deployers (what pool discovery already gave us)
   let pools = condensed.filter((p) => {
@@ -832,6 +839,12 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
 
   const eligible = pools
     .filter((p) => {
+      const block = poolEntryBlock(p, config.screening);
+      if (block) {
+        log("screening", `[${block.block_code}] ${p.pool}: ${block.reason}`);
+        pushFilteredReason(filteredOut, p, block.reason, 6);
+        return false;
+      }
       const entryRejection = entryQualityRejection({ volume: p.volume_window ?? p.volume, organic: p.organic_score ?? p.base?.organic_score }, config.screening)
         || readStopLossCooldown(p.base?.mint, config.screening.stopLossCooldownMinutes);
       if (entryRejection) {
@@ -895,7 +908,7 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       }
       return true;
     })
-    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
+    .sort(compareCandidates)
     .slice(0, limit);
 
   if (config.screening.avoidPvpSymbols && eligible.length > 0) {
@@ -1119,6 +1132,9 @@ export async function getPoolDetail({ pool_address, timeframe = "5m" }) {
  * Raw API returns ~100+ fields per pool. The LLM only needs ~20.
  */
 export function condensePool(p, timeframe) {
+  const tokenAgeHours = p.token_x?.created_at
+    ? Math.floor((Date.now() - (p.token_x.created_at > 1e12 ? p.token_x.created_at : p.token_x.created_at * 1000)) / 3_600_000)
+    : null;
   return {
     pool: p.pool_address,
     name: p.name,
@@ -1155,9 +1171,8 @@ export function condensePool(p, timeframe) {
     holders: p.base_token_holders,
     mcap: round(p.token_x?.market_cap),
     organic_score: ceilOrganicScore(p.token_x?.organic_score),
-    token_age_hours: p.token_x?.created_at
-      ? Math.floor((Date.now() - (p.token_x.created_at > 1e12 ? p.token_x.created_at : p.token_x.created_at * 1000)) / 3_600_000)
-      : null,
+    token_age_hours: tokenAgeHours,
+    ...(poolGuardsEnabled(config.screening) && timeframe === "30m" ? poolEntryMetrics(p, tokenAgeHours) : {}),
     dev: p.token_x?.dev || null,
 
     // Position health

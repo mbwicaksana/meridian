@@ -11,6 +11,11 @@ import { candidateFixture, EPOCH } from "./v290-candidate-fixture.js";
 import { formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred } from "../gmgn-screening-status.js";
 import { normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence } from "../deploy-sizing.js";
 import { evaluateStopLossClosePreflight } from "../tools/executor.js";
+import * as entryPolicy from "../pool-entry-policy.js";
+import * as entryChecks from "../entry-tightening.js";
+import * as organicScore from "../organic-score.js";
+import * as indicatorEvidence from "../indicator-evidence.js";
+import * as fallbackIndicators from "../fallback-indicators.js";
 
 const indexSource = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
 const dlmmSource = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
@@ -39,22 +44,46 @@ test("pure formatter validates WIB timing/source, redacts payload, makes no heal
   }
 });
 
-function ageFixture(fetchImpl, source = "gmgn") {
+function ageFixture(fetchImpl, source = "gmgn", detail = null) {
   const start = dlmmSource.indexOf("async function resolveFreshTokenAgeEvidence");
   const end = dlmmSource.indexOf("export function classifyPreSignPolicyTransition", start);
   let options;
   const config = { screening: { source, timeframe: "5m" } };
   const resolve = vm.runInNewContext(dlmmSource.slice(start, end).replace("export ", "") + "\nresolveFreshTokenAgeEvidence", {
-    config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred,
+    config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy,
     normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence,
     fetchFreshGmgnTokenAgeEvidence: async (baseMint, value) => { options = value; return fetchImpl(baseMint, value); },
-    getPoolDetail: async () => ({ token_x: { address: mint, created_at: now - 24 * 3600000 } }),
+    getPoolDetail: async ({timeframe}) => {
+      if (detail) assert.equal(timeframe, '30m');
+      return detail ?? { token_x: { address: mint, created_at: now - 24 * 3600000 } };
+    },
   });
   const evidence = normalizeMeteoraTokenAgeEvidence({ token_x: { address: mint, created_at: now - 24 * 3600000 } }, {
     expectedBaseMint: mint, requestedAt: new Date().toISOString(), receivedAt: new Date().toISOString(),
   });
-  return { run: () => resolve({ poolAddress: "pool", baseMint: mint, meteoraEvidence: evidence, meteoraTokenMint: mint }), options: () => options };
+  return { run: () => resolve({ poolAddress: "pool", baseMint: mint, meteoraEvidence: evidence, meteoraTokenMint: mint }), options: () => options,
+    resolve, config };
 }
+
+test('pre-sign policy refresh uses the same pool and 30m metrics; rechecks on a new observation', async () => {
+  const detail = {pool_address: 'pool', token_x: {address:mint, created_at:Date.now()-200*3600000},
+    active_tvl: 2000, volume: 800, fee_pct: 2, fee_active_tvl_ratio: 1.5};
+  const f = ageFixture(async () => ({evidence:normalizeMeteoraTokenAgeEvidence(detail, {
+    requestedAt:new Date().toISOString(),receivedAt:new Date().toISOString(),
+  })}), 'gmgn', detail);
+  Object.assign(f.config.screening, {matureTokenRiskGuardEnabled:true,highBaseFeeGuardEnabled:true,
+    minFeeActiveTvlRatio:0.4,maxFeeActiveTvlRatio:8});
+  const run = () => f.resolve({poolAddress:'pool',baseMint:mint});
+  assert.equal((await run()).status, 'accepted');
+  detail.volume = 1000;
+  assert.equal((await run()).block_code, 'mature_token_risk');
+  detail.volume = 999; detail.fee_pct = 5;
+  assert.equal((await run()).block_code, 'high_base_fee');
+  detail.fee_pct = 1; detail.pool_address = 'different';
+  assert.equal((await run()).block_code, 'pool_entry_preflight_invalid');
+  detail.pool_address = 'pool'; detail.fee_active_tvl_ratio = 8.001;
+  assert.equal((await run()).block_code, 'pool_entry_preflight_invalid');
+});
 
 test("deploy-age ban/deadline/unavailable cannot authorize required GMGN via fresh Meteora", async () => {
   for (const code of ["deferred_rate_limit", "gmgn_admission_deadline", "gmgn_admission_queue_full"]) {
@@ -114,7 +143,7 @@ test("typed GMGN defer releases actual deployment wrapper lease and entry busy g
 
 function cycleFixture(candidateImpl) {
   const start = indexSource.indexOf("export async function runScreeningCycle");
-  const end = indexSource.indexOf("function evaluatePnlPollPosition", start);
+  const end = indexSource.indexOf("\n}", start) + 2;
   const notifications = [];
   let entries = 0;
   const context = vm.createContext({
@@ -135,7 +164,7 @@ function cycleFixture(candidateImpl) {
     getTopCandidates: candidateImpl,
     assertCandidateGenerationCurrent: () => {},
     buildOpportunityEntryProvenance: (_trigger, candidate, exact) => ({ pool: candidate.pool, mint: candidate.base.mint, exact }),
-    insertDeploySizingReportDetails: text => text, buildGmgnFunnelReport: () => "",
+    insertDeploySizingReportDetails: text => text, enforceDeployReportOutcome: text => text, buildGmgnFunnelReport: () => "",
     deployResultState: (result, success) => success ? "deployed" : result?.blocked ? "attempt_blocked" : "failed",
     log() {}, appendDecision() {}, telegramEnabled: () => true,
     sendMessage: async message => { notifications.push(message); return { result: { message_id: notifications.length } }; },
@@ -311,6 +340,9 @@ async function realWorkflow(t, count, delay = 2500) {
     } });
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
+    "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
+    "../fallback-indicators.js": fallbackIndicators,
     "../config.js": { config: data.config }, "../logger.js": { log() {} },
     "../gmgn-admission.js": { parseGmgnCooldown, createGmgnAdmission: options => {
       const gate = createGmgnAdmission({ ...options, rootDir, pollMs: 1000,
@@ -342,6 +374,30 @@ async function realWorkflow(t, count, delay = 2500) {
   t.after(async () => { for (const gate of gates) await gate.close(); fs.rmSync(rootDir, { recursive: true, force: true }); });
   return { context, gates, rootDir, elapsed: () => elapsed, api: modules.get("./screening.js").namespace, gmgn: modules.get("./gmgn.js").namespace, Clock, now, advance, calls, config: data.config, records };
 }
+
+test('same-mint discovery selects preferred and eligible pools before the shortlist limit', async t => {
+  const h = await realWorkflow(t, 4, 0);
+  Object.assign(h.config.screening, {matureTokenRiskGuardEnabled: true, highBaseFeeGuardEnabled: true,
+    feeActiveTvlPriorityEnabled: true, minFeeActiveTvlRatio: 0.4, maxFeeActiveTvlRatio: 8});
+  h.config.gmgn.indicatorFilter = false;
+  const [young, old, expensive, rejected] = [...h.records.values()];
+  for (const record of h.records.values()) {
+    Object.assign(record.details[0], {fee_active_tvl_ratio: 7, active_tvl: 20000, volume: 9000});
+    Object.assign(record.details[1], {fee_active_tvl_ratio: 1.99999, active_tvl: 20000, volume: 10000});
+  }
+  old.token.creation_timestamp = EPOCH / 1000 - 168 * 3600;
+  for (const record of [expensive, rejected]) {
+    record.details[1].volume = 9999.99;
+    record.pools[1].pool_config.base_fee_pct = 5;
+  }
+  rejected.pools[0].pool_config.base_fee_pct = 5;
+  const result = await h.api.getTopCandidates({limit: 4, forceFresh: true});
+  assert.equal(result.candidates.length, 3);
+  assert.equal(result.candidates[0].pool, young.pools[1].address);
+  assert.equal(result.candidates[0].fee_active_tvl_ratio, 1.99999);
+  for (const record of [old, expensive]) assert.ok(result.candidates.some(c => c.pool === record.pools[0].address));
+  assert.ok(result.all_filtered.some(r => r.stage === 6 && /Filter B/.test(r.reason)));
+});
 
 test("missing GMGN risk evidence cannot enter workflow candidate authority", { timeout: 120000 }, async t => {
   const h = await realWorkflow(t, 20, 0);

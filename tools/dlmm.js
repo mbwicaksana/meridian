@@ -72,6 +72,7 @@ import { consumeStagedFilterSnapshot, peekStagedFilterSnapshot } from "../signal
 import { cloneFilterSnapshot, signalSnapshotFromFilter } from "../filter-snapshot.js";
 import { buildPosition, computePositions } from "./pnl.js";
 import { getPoolDetail } from "./screening.js";
+import { feeWithinBounds, poolEntryBlock, poolEntryMetrics, poolGuardsEnabled } from "../pool-entry-policy.js";
 import { fetchFreshGmgnTokenAgeEvidence } from "./gmgn.js";
 import { formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred } from "../gmgn-screening-status.js";
 import { amountToLamports, inspectOperatorAmountCapability } from "./deploy-context.js";
@@ -2470,15 +2471,19 @@ export function tokenAgeEvidenceFromPoolDetail(poolDetail, expectedBaseMint, obs
   });
 }
 
-async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvidence = null, meteoraTokenMint = null }) {
+async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvidence = null, meteoraTokenMint = null,
+  poolEntry = null, checkEntry = true }) {
   let freshMeteoraEvidence = meteoraEvidence;
   let freshMeteoraMint = meteoraTokenMint;
-  if (!freshMeteoraEvidence && !freshMeteoraMint) {
+  const guards = checkEntry && poolGuardsEnabled(config.screening);
+  if ((!freshMeteoraEvidence && !freshMeteoraMint) || (guards && !poolEntry)) {
     const requestedAt = new Date().toISOString();
-    const detail = await getPoolDetail({ pool_address: poolAddress, timeframe: config.screening.timeframe || "5m" }).catch(() => null);
+    const timeframe = guards ? "30m" : config.screening.timeframe || "5m";
+    const detail = await getPoolDetail({ pool_address: poolAddress, timeframe }).catch(() => null);
     const receivedAt = new Date().toISOString();
     freshMeteoraMint = typeof detail?.token_x?.address === "string" ? detail.token_x.address.trim() : null;
     freshMeteoraEvidence = normalizeMeteoraTokenAgeEvidence(detail, { expectedBaseMint: baseMint, requestedAt, receivedAt });
+    if (guards) poolEntry = { pool: detail?.pool_address ?? detail?.address ?? detail?.pool, mint: freshMeteoraMint, ...poolEntryMetrics(detail) };
   }
   const gmgn = await fetchFreshGmgnTokenAgeEvidence(baseMint, {
     consumer: "deploy_age", deadlineAt: Date.now() + 5_000, minRequestedAt: Date.now(),
@@ -2493,12 +2498,18 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
   if (String(config.screening.source).toLowerCase() === "gmgn" && !gmgn?.evidence && !gmgn?.identityMismatch) {
     throw Object.assign(new Error("Required GMGN evidence unavailable"), { code: "deferred_unavailable" });
   }
-  return reconcileTokenAgeEvidence({
+  const resolved = reconcileTokenAgeEvidence({
     meteoraEvidence: freshMeteoraEvidence,
     gmgnEvidence: gmgn?.evidence ?? null,
     meteoraIdentityMismatch: freshMeteoraMint != null && freshMeteoraMint !== baseMint,
     gmgnIdentityMismatch: gmgn?.identityMismatch === true,
   });
+  if (!guards || resolved.status === "blocked") return resolved;
+  if (poolEntry.pool !== poolAddress || poolEntry.mint !== baseMint || !feeWithinBounds(poolEntry.fee_active_tvl_ratio, config.screening)) {
+    return { status: "blocked", block_code: "pool_entry_preflight_invalid", reason: "Fresh pool identity or fee/active-TVL bounds failed." };
+  }
+  const block = poolEntryBlock({ ...poolEntry, token_age_hours: resolved.evidence.token_age_hours }, config.screening);
+  return block ? { status: "blocked", ...block } : resolved;
 }
 
 export function classifyPreSignPolicyTransition(previousPolicy, nextPolicy, { amountBearing = true, liquiditySubmissionStarted = false } = {}) {
@@ -2744,11 +2755,13 @@ async function deployPositionUnlocked({
   const ageResolution = await resolveFreshTokenAgeEvidence({
     poolAddress: pool_address,
     baseMint,
+    poolEntry: context.poolEntryPreflight,
     meteoraEvidence: context.tokenAgeEvidence ?? null,
     meteoraTokenMint: context.poolDetailPreflight?.token_x?.address ?? null,
   });
   if (ageResolution.status === "blocked") {
-    return { success: false, blocked: true, block_code: ageResolution.block_code, base_mint: baseMint, age_evidence_resolution: ageResolution.resolution };
+    return { success: false, blocked: true, block_code: ageResolution.block_code, base_mint: baseMint,
+      age_evidence_resolution: ageResolution.resolution, reason: ageResolution.reason };
   }
   const tokenAgeEvidence = ageResolution.evidence;
   const exposure = classifyBaseMintExposure({ wallet: walletAddress, baseMint });
@@ -3105,9 +3118,12 @@ async function deployPositionUnlocked({
       error.block_code = "sizing_config_changed";
       throw error;
     }
-    const refreshedAge = await resolveFreshTokenAgeEvidence({ poolAddress: pool_address, baseMint });
+    // Recheck replacements and the first funding of a wide position. Do not
+    // strand the remaining chunks once a prior liquidity leg has landed.
+    const refreshedAge = await resolveFreshTokenAgeEvidence({ poolAddress: pool_address, baseMint,
+      checkEntry: !isWideRange || !liquiditySubmissionStarted });
     if (refreshedAge.status === "blocked") {
-      const error = new Error(`Token age evidence blocked before signing: ${refreshedAge.block_code}.`);
+      const error = new Error(refreshedAge.reason || `Token age evidence blocked before signing: ${refreshedAge.block_code}.`);
       error.block_code = refreshedAge.block_code;
       throw error;
     }

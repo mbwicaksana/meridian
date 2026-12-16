@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { feePriority, feeWithinBounds, poolEntryBlock } from "./pool-entry-policy.js";
 
-export const SELECTOR_POLICY = "DETERMINISTIC_ENTRY_V1";
+export const SELECTOR_POLICY = "DETERMINISTIC_ENTRY_V2";
 function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
@@ -11,6 +12,7 @@ const address = v => typeof v === "string" && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.te
 
 // Pure recommendation only. No transport, executor, persistence or config writes.
 export function selectDeterministicCandidate({ candidates, settings, opportunity = null }) {
+  const screening = settings?.screening;
   const rejected = [], ranked = [];
   const counts = new Map();
   for (const p of candidates) counts.set(p.pool, (counts.get(p.pool) ?? 0) + 1);
@@ -19,11 +21,13 @@ export function selectDeterministicCandidate({ candidates, settings, opportunity
     const values = { fee: p.fee_active_tvl_ratio, volume: p.volume_window ?? p.volume, organic: p.organic_score ?? p.base?.organic_score };
     const invalid = Object.keys(values).filter(k => !finite(values[k]));
     const reason = !address(pool) || !address(mint) ? "invalid_identity" : counts.get(pool) > 1 ? "duplicate_pool"
-      : invalid.length ? `missing_or_invalid_${invalid.join("_")}` : Number(values.organic) > 100 ? "invalid_organic" : null;
+      : invalid.length ? `missing_or_invalid_${invalid.join("_")}` : Number(values.organic) > 100 ? "invalid_organic"
+      : !feeWithinBounds(values.fee, screening) ? "fee_active_tvl_out_of_bounds" : poolEntryBlock(p, screening)?.block_code;
     if (reason) { rejected.push({ pool: typeof pool === "string" ? pool : null, reason }); continue; }
     ranked.push({ pool, mint, fee: Number(values.fee), volume: Number(values.volume), organic: Number(values.organic) });
   }
-  ranked.sort((a, b) => b.fee - a.fee || b.volume - a.volume || b.organic - a.organic || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0));
+  ranked.sort((a, b) => feePriority(b.fee, screening) - feePriority(a.fee, screening)
+    || b.fee - a.fee || b.volume - a.volume || b.organic - a.organic || (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0));
   let selected = ranked[0] ?? null;
   if (opportunity) selected = ranked.find(p => p.pool === opportunity.candidate_pool && p.mint === opportunity.candidate_base_mint) ?? null;
   rejected.sort((a, b) => String(a.pool).localeCompare(String(b.pool)) || a.reason.localeCompare(b.reason));

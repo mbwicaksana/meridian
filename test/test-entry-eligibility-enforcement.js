@@ -4,6 +4,7 @@ import vm from "node:vm";
 import test from "node:test";
 import { entryQualityRejection } from "../entry-tightening.js";
 import { ceilOrganicScore } from "../organic-score.js";
+import { poolEntryBlock, poolEntryMetrics, poolGuardsEnabled } from "../pool-entry-policy.js";
 
 const index = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
 const executor = fs.readFileSync(new URL("../tools/executor.js", import.meta.url), "utf8");
@@ -34,19 +35,31 @@ test("opportunity callback also refuses absent shortlist pool", async () => {
 
 const start = executor.indexOf("async function validateDeployPoolThresholds(");
 const end = executor.indexOf("\nfunction freezeDeployRangeSource", start);
-async function preflight(organic, { minOrganic = 60, volume = 500, pool = "requested" } = {}) {
-  const detail = { pool_address: pool, token_x: { address: "mint", organic_score: organic }, volume };
+async function preflight(organic, { minOrganic = 60, volume = 500, pool = "requested", guards = false, age = 24, fee = 2 } = {}) {
+  const detail = { pool_address: pool, token_x: { address: "mint", organic_score: organic }, volume, active_tvl: 2000, fee_pct: fee };
   const run = vm.runInNewContext(`${executor.slice(start, end)}\nvalidateDeployPoolThresholds`, {
-    config: { screening: { minOrganic, minPoolVolume: 500 } },
-    getVolatilityTimeframe: () => "5m", fetchFreshPoolDetail: async () => ({ detail }),
-    buildMeteoraTokenAgeEvidence: () => null, poolDetailTvl: () => 5000,
+    config: { screening: { minOrganic, minPoolVolume: 500, matureTokenRiskGuardEnabled: guards, highBaseFeeGuardEnabled: guards } },
+    poolEntryBlock, poolEntryMetrics, poolGuardsEnabled,
+    getVolatilityTimeframe: () => "5m", fetchFreshPoolDetail: async (_, timeframe) => {
+      assert.equal(timeframe, guards ? "30m" : "5m");
+      return { detail };
+    },
+    buildMeteoraTokenAgeEvidence: () => ({token_age_hours: age}), poolDetailTvl: () => 5000,
     entryQualityRejection, ceilOrganicScore, readStopLossCooldown: () => null,
     numberOrNull: value => value == null ? null : Number(value),
     poolDetailFeeActiveTvlRatio: () => 1, poolDetailVolatility: () => 5,
     poolDetailBinStep: () => 80, freezeDeployRangeSource: () => "explicit_bins", log() {},
   });
-  return run({ pool_address: "requested", organic_score: 100 }, {});
+  return run({ pool_address: "requested", organic_score: 100, token_age_hours: 1, base_fee: 1, volume_window: 50000 }, {});
 }
+
+test("fresh 30m pool guard inputs take precedence over caller values", async () => {
+  const risk = await preflight(80, {guards: true, volume: 1000, age: 168});
+  assert.equal(risk.preflight.block_code, "mature_token_risk");
+  const fee = await preflight(80, {guards: true, volume: 999, fee: 5});
+  assert.equal(fee.preflight.block_code, "high_base_fee");
+  assert.equal((await preflight(80, {guards: true, volume: 1000, fee: 5})).pass, true);
+});
 
 test("fresh organic rejects 59 despite caller score; accepts threshold 60 and numeric strings", async () => {
   assert.match((await preflight(59)).reason, /organic score 59 < min 60/);

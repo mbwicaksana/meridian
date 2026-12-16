@@ -1,10 +1,17 @@
 import { selectDeterministicCandidate } from "./deterministic-selector.js";
 import { config } from "./config.js";
 import { executeTool } from "./tools/executor.js";
+import { feePriority } from "./pool-entry-policy.js";
+import { log } from "./logger.js";
 
 export async function executeDeterministicCycle(options, execute = executeTool) {
   const selected = selectDeterministicCandidate({ candidates: options.candidates,
     settings: { screening: config.screening, strategy: config.strategy }, opportunity: options.opportunity });
+  if (config.screening.feeActiveTvlPriorityEnabled) {
+    log("screening", JSON.stringify({ event: "POOL_ENTRY_SELECTION", policy: selected.policy, selected: selected.selected_pool,
+      ranked: selected.ranked.map(({pool, fee}) => ({pool, fee_active_tvl_ratio: fee, preferred: !!feePriority(fee, config.screening)})),
+      rejected: selected.rejected }));
+  }
   if (!selected.selected_pool) return { content: `⛔ NO DEPLOY\nDeterministic selection: ${selected.status}` };
   // Conservative first release: one attempt. Never retry an unknown submission.
   const candidate = options.candidates.find(p => p.pool === selected.selected_pool);
@@ -36,7 +43,6 @@ export async function agentLoop(_goal, _steps, _history, role = "GENERAL", _mode
     const content = scan.complete === true && Array.isArray(scan.positions)
       ? `Deterministic health: ${scan.positions.length} open positions. Position scan complete.`
       : "Deterministic health: position scan unavailable or incomplete.";
-    const { log } = await import("./logger.js");
     log("health", content);
     return { content };
   }

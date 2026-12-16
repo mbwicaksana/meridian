@@ -236,6 +236,9 @@ export const config = {
     excludeHighSupplyConcentration: u.excludeHighSupplyConcentration ?? true,
     minPoolVolume: u.minPoolVolume ?? 0,
     stopLossCooldownMinutes: u.stopLossCooldownMinutes ?? 0,
+    matureTokenRiskGuardEnabled: u.matureTokenRiskGuardEnabled === true,
+    highBaseFeeGuardEnabled: u.highBaseFeeGuardEnabled === true,
+    feeActiveTvlPriorityEnabled: u.feeActiveTvlPriorityEnabled === true,
     minFeeActiveTvlRatio: u.minFeeActiveTvlRatio ?? 0.10,
     maxFeeActiveTvlRatio: u.maxFeeActiveTvlRatio ?? null,  // ceiling to reject over-pumped pools (null = disabled)
     minTvl:            u.minTvl            ?? 10_000,
@@ -643,6 +646,9 @@ export function reloadScreeningThresholds() {
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = fresh.minFeeActiveTvlRatio;
     if (Number.isFinite(fresh.minPoolVolume) && fresh.minPoolVolume >= 0) s.minPoolVolume = fresh.minPoolVolume;
     if (Number.isFinite(fresh.stopLossCooldownMinutes) && fresh.stopLossCooldownMinutes >= 0) s.stopLossCooldownMinutes = fresh.stopLossCooldownMinutes;
+    for (const key of ["matureTokenRiskGuardEnabled", "highBaseFeeGuardEnabled", "feeActiveTvlPriorityEnabled"]) {
+      if (typeof fresh[key] === "boolean") s[key] = fresh[key];
+    }
     if (fresh.maxFeeActiveTvlRatio !== undefined) s.maxFeeActiveTvlRatio = fresh.maxFeeActiveTvlRatio;
     if (fresh.minTokenFeesSol  != null) s.minTokenFeesSol  = fresh.minTokenFeesSol;
     if (fresh.maxTop10Pct      != null) s.maxTop10Pct      = fresh.maxTop10Pct;

@@ -220,6 +220,8 @@ function coordinatePositiveExit(position, result, peakResult, requiredCount) {
 if (isMain) {
   log("startup", "DLMM LP Agent starting...");
   log("startup", `Mode: ${process.env.DRY_RUN === "true" ? "DRY RUN" : "LIVE"}`);
+  const s = config.screening;
+  log("startup", `Pool entry: R=${s.matureTokenRiskGuardEnabled} B=${s.highBaseFeeGuardEnabled} feePriority[1,2)=${s.feeActiveTvlPriorityEnabled} fee/active-TVL=${s.minFeeActiveTvlRatio}..${s.maxFeeActiveTvlRatio}%`);
   log("startup", `Model: ${process.env.LLM_MODEL || "MiMo-V2.5"}`);
   log("startup", `Positive-exit authority=2.1.15 confirm_ticks=${config.pnl?.confirmTicks ?? 2} sanity_limit=${config.management?.pnlSanityMaxDiffPct ?? 5}pp meteora_cache_ttl=${config.pnl?.depositCacheTtlSec ?? 60}s dynamic_ttl=${config.pnl?.dynamicCacheTtlEnabled ? "on" : "off"}/${config.pnl?.dynamicCacheTtlMinSec ?? 15}s refresh_cooldown=${POSITIVE_EXIT_REFRESH_COOLDOWN_MS / 1000}s grace_ticks=${config.pnl?.positiveExitGraceTicks ?? 3} deposits_missing_fallback=${config.pnl?.depositsMissingFallbackEnabled ? "on" : "off"} bin_spike_filter=${config.pnl?.binSpikeFilterEnabled ? "on" : "off"}/${config.pnl?.binSpikeJumpThresholdPct ?? 5}%`);
   ensureAgentId();

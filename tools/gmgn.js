@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "crypto";
 import { ceilOrganicScore } from "../organic-score.js";
+import { feePriority, feeWithinBounds, poolEntryBlock, poolEntryMetrics, poolGuardsEnabled } from "../pool-entry-policy.js";
 import { fileURLToPath } from "node:url";
 import { setDefaultResultOrder } from "dns";
 import { config } from "../config.js";
@@ -959,6 +960,7 @@ async function fetchPoolDetailDirect(poolAddress, context = {}) {
   }, context);
   if (!data) return null;
   const pool = (data?.data || [])[0] ?? null;
+  if (pool && pool.pool_address !== poolAddress) return null;
 
   // Fallback: if volatility=0 at 30m (no trades in window), escalate to 1h
   if (pool && (pool.volatility == null || Number(pool.volatility) === 0)) {
@@ -970,7 +972,7 @@ async function fetchPoolDetailDirect(poolAddress, context = {}) {
       }, context);
       if (data1h) {
         const pool1h = (data1h?.data || [])[0] ?? null;
-        if (pool1h && Number(pool1h.volatility) > 0) {
+        if (pool1h?.pool_address === poolAddress && Number(pool1h.volatility) > 0) {
           pool.volatility = pool1h.volatility;
           pool.volatility_timeframe = "1h";
         }
@@ -981,7 +983,12 @@ async function fetchPoolDetailDirect(poolAddress, context = {}) {
   return pool;
 }
 
-async function pickBestPool(pools, context = {}) {
+function rankTokenAgeHours(token) {
+  const created = requiredNum(token.creation_timestamp);
+  return created > 0 ? Math.floor((Date.now() / 1000 - created) / 3600) : null;
+}
+
+async function pickBestPool(pools, token, context = {}) {
   const details = await Promise.all(
     pools.map((pool) =>
       fetchPoolDetailDirect(pool.address || pool.pool_address, context).catch(error => {
@@ -991,15 +998,34 @@ async function pickBestPool(pools, context = {}) {
     )
   );
   if (pools.length <= 1) return { pool: pools[0] ?? null, detail: details[0] ?? null };
+  const s = config.screening;
+  const policyActive = poolGuardsEnabled(s) || s.feeActiveTvlPriorityEnabled;
+  const age = rankTokenAgeHours(token);
   const scored = pools.map((pool, i) => {
     const d = details[i];
+    const metrics = poolEntryMetrics(d, age, pool.pool_config?.base_fee_pct);
     const activeTvl = num(d?.active_tvl ?? pool.active_tvl ?? pool.tvl ?? pool.liquidity);
-    const feeActiveTvlRatio = Number.isFinite(Number(d?.fee_active_tvl_ratio))
-      ? Number(d.fee_active_tvl_ratio)
-      : 0;
-    return { pool, detail: d, feeActiveTvlRatio, activeTvl };
+    const feeActiveTvlRatio = metrics.fee_active_tvl_ratio ?? 0;
+    if (!policyActive) return { pool, detail: d, feeActiveTvlRatio, activeTvl };
+    const block = poolEntryBlock(metrics, s);
+    const bin = requiredNum(pool.pool_config?.bin_step ?? d?.dlmm_params?.bin_step);
+    const tvl = requiredNum(d?.tvl ?? pool.tvl ?? pool.liquidity);
+    const volatility = requiredNum(d?.volatility);
+    const organic = ceilOrganicScore(d?.token_x?.organic_score);
+    const eligible = !block && feeWithinBounds(metrics.fee_active_tvl_ratio, s)
+      && bin > 0 && bin >= (s.minBinStep ?? 0) && bin <= (s.maxBinStep ?? Infinity)
+      && tvl >= Math.max(config.gmgn.minTvl ?? 0, s.minTvl ?? 0) && (s.maxTvl == null || tvl <= s.maxTvl)
+      && volatility > 0 && volatility >= (s.minVolatility ?? 0) && (!(s.maxVolatility > 0) || volatility <= s.maxVolatility)
+      && (!(s.minOrganic > 0) || organic >= s.minOrganic)
+      && (!(s.minPoolVolume > 0) || metrics.volume_window >= s.minPoolVolume);
+    if (block) log("gmgn", `[${block.block_code}] ${pool.address || pool.pool_address}: ${block.reason}`);
+    return { pool, detail: d, feeActiveTvlRatio, activeTvl, eligible, blocked: !!block };
   });
-  scored.sort((a, b) => b.feeActiveTvlRatio - a.feeActiveTvlRatio || b.activeTvl - a.activeTvl);
+  // Don't discard a viable pool for this mint in favour of an ineligible priority pool.
+  scored.sort((a, b) => (policyActive && Number(a.blocked) - Number(b.blocked))
+    || (policyActive && Number(b.eligible) - Number(a.eligible))
+    || feePriority(b.feeActiveTvlRatio, s) - feePriority(a.feeActiveTvlRatio, s)
+    || b.feeActiveTvlRatio - a.feeActiveTvlRatio || b.activeTvl - a.activeTvl);
   return { pool: scored[0].pool, detail: scored[0].detail };
 }
 
@@ -1040,13 +1066,13 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
   // Stage 5 Pool Discovery provides active_tvl and fee_active_tvl_ratio
   // Stage 3 Meteora search provides tvl and bin_step/base_fee_pct via pool_config
   const tvl = num(poolDetail?.tvl ?? pool.tvl ?? pool.liquidity);
-  const activeTvl = num(poolDetail?.active_tvl ?? pool.active_tvl ?? tvl);
-  const feeActiveTvlRatio = Number.isFinite(Number(poolDetail?.fee_active_tvl_ratio))
-    ? Number(Number(poolDetail.fee_active_tvl_ratio).toFixed(4))
-    : null;
-  const poolVolumeWindowUsd = poolDetail?.volume != null && Number.isFinite(Number(poolDetail.volume))
-    ? round(Number(poolDetail.volume))
-    : null;
+  const metrics = poolEntryMetrics(poolDetail, rankTokenAgeHours(token), pool.pool_config?.base_fee_pct);
+  // Preserve exact boundaries for active policies. Never use token volume or total TVL in R/B.
+  if (!poolGuardsEnabled(config.screening) && !config.screening.feeActiveTvlPriorityEnabled) {
+    metrics.active_tvl = round(num(poolDetail?.active_tvl ?? pool.active_tvl ?? tvl));
+    metrics.volume_window = round(metrics.volume_window);
+    metrics.fee_active_tvl_ratio = metrics.fee_active_tvl_ratio == null ? null : Number(metrics.fee_active_tvl_ratio.toFixed(4));
+  }
   const kolCount = (holdersAnalysis.kolHolding ?? num(token.renowned_count) ?? num(info?.wallet_tags_stat?.renowned_wallets)) ?? 0;
   const smartCount = ((holdersAnalysis.smartHolding ?? 0) + (holdersAnalysis.smartAccumulating ?? 0)) || num(token.smart_degen_count) || num(info?.wallet_tags_stat?.smart_wallets) || 0;
   const organicResult = deriveOrganicScore({ token, poolDetail, info, holdersAnalysis });
@@ -1060,7 +1086,7 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
     num(holdersAnalysis?.preferredKolHolding) * 75 -
     num(holdersAnalysis?.dumpKolSignificantCount) * 100 -
     num(holdersAnalysis?.dumpKolMinorCount) * 20 +
-    num(feeActiveTvlRatio) * 1000 +
+    num(metrics.fee_active_tvl_ratio) * 1000 +
     Math.max(0, 100 - num(security?.rug_ratio) * 100) * 5;
 
   return {
@@ -1079,14 +1105,10 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
     pool_type: "dlmm",
     // Stage 3 Meteora search: pool_config.bin_step / base_fee_pct
     bin_step: pool.pool_config?.bin_step ?? poolDetail?.dlmm_params?.bin_step ?? null,
-    fee_pct: pool.pool_config?.base_fee_pct ?? poolDetail?.fee_pct ?? null,
     // Stage 5 Pool Discovery: active_tvl, fee_active_tvl_ratio, volatility, volume, positions
     tvl: round(tvl),
-    active_tvl: round(activeTvl),
-    fee_active_tvl_ratio: feeActiveTvlRatio,
+    ...metrics,
     volatility: poolDetail?.volatility != null ? Number(Number(poolDetail.volatility).toFixed(2)) : null,
-    volume_window: poolVolumeWindowUsd,
-    timeframe: "30m",
     unique_lps: scoreMetric(poolDetail?.unique_lps),
     positions_created: scoreMetric(poolDetail?.positions_created),
     active_positions: scoreMetric(poolDetail?.active_positions),
@@ -1096,7 +1118,6 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
     // Stage 1 GMGN rank: token-level metrics
     holders: num(token.holder_count || info.holder_count),
     mcap: round(num(token.market_cap || (num(info.price) * num(info.circulating_supply)))),
-    token_age_hours: token.creation_timestamp ? Math.floor((Date.now() / 1000 - num(token.creation_timestamp)) / 3600) : null,
     dev: info.dev?.creator_address || null,
     price: num(info.price || token.price),
     price_change_pct: num(token.price_change_percent5m ?? token.price_change_percent),
@@ -1161,7 +1182,7 @@ async function checkBounceSetup(mint, context = {}, entry) {
     reason=indicatorFailureReason(error);
     const end=Math.floor(Date.now()/900000)*900, length=config.indicators.rsiLength??2;
     try {
-      entry.selectedPool=await pickBestPool(entry.topPools,context);
+      entry.selectedPool=await pickBestPool(entry.topPools,entry.token,context);
       const pool=entry.selectedPool.pool;
       const addr=pool?.address||pool?.pool_address;
       if(!addr) throw Error('missing pool');
@@ -1468,7 +1489,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
     publish();
     const mint = token.address;
     try {
-      const { pool, detail: poolDetail } = selectedPool ?? await pickBestPool(topPools, context);
+      const { pool, detail: poolDetail } = selectedPool ?? await pickBestPool(topPools, token, context);
       if (!pool) {
         addFiltered(filtered, 5, token.symbol || mint, "pool selection failed", mint);
         continue;

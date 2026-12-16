@@ -6,6 +6,11 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createGmgnAdmission, parseGmgnCooldown } from "../gmgn-admission.js";
 import { candidateFixture, EPOCH } from "./v290-candidate-fixture.js";
+import * as entryPolicy from "../pool-entry-policy.js";
+import * as entryChecks from "../entry-tightening.js";
+import * as organicScore from "../organic-score.js";
+import * as indicatorEvidence from "../indicator-evidence.js";
+import * as fallbackIndicators from "../fallback-indicators.js";
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 2));
 async function until(check) {
@@ -61,6 +66,9 @@ async function fixture(t, { count = 20, hold, holdPost = false, mutate } = {}) {
     TextDecoder, structuredClone, setTimeout: setTimer, clearTimeout: id => timers.delete(id), fetch: fetchImpl });
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
+    "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
+    "../fallback-indicators.js": fallbackIndicators,
     "../config.js": { config: data.config }, "../logger.js": { log() {} },
     "../gmgn-admission.js": { parseGmgnCooldown, createGmgnAdmission: options => {
       // Only clock/persistence location are injected; admission and transport are production code.

@@ -1,5 +1,6 @@
 import { discoverPools, getPoolDetail, getTopCandidates, invalidateDiscoveryCache } from "./screening.js";
 import { ceilOrganicScore } from "../organic-score.js";
+import { poolEntryBlock, poolEntryMetrics, poolGuardsEnabled } from "../pool-entry-policy.js";
 import { formatGmgnScreeningStatus, gmgnDeferredStatus } from "../gmgn-screening-status.js";
 import { computeBinsBelow } from "./bins-helper.js";
 import {
@@ -424,7 +425,8 @@ export function buildMeteoraTokenAgeEvidence(detail, { requestedAt, receivedAt }
 async function validateDeployPoolThresholds(args, deployContext) {
   let detail;
   let receipt;
-  const volatilityTimeframe = getVolatilityTimeframe(config.screening.timeframe);
+  const guards = poolGuardsEnabled(config.screening);
+  const volatilityTimeframe = guards ? "30m" : getVolatilityTimeframe(config.screening.timeframe);
   try {
     receipt = await fetchFreshPoolDetail(args.pool_address, volatilityTimeframe);
     detail = receipt.detail;
@@ -466,6 +468,16 @@ async function validateDeployPoolThresholds(args, deployContext) {
   const entryRejection = entryQualityRejection({ volume: detail.volume, organic }, config.screening)
     || readStopLossCooldown(detail.token_x?.address, config.screening.stopLossCooldownMinutes);
   if (entryRejection) return { pass: false, reason: entryRejection };
+  if (guards) {
+    // Never use caller-supplied volume, fee or age. If the pool omits age,
+    // the lower deploy check resolves it through the existing GMGN fallback.
+    const inputs = poolEntryMetrics(detail, deployContext.tokenAgeEvidence?.token_age_hours);
+    const block = poolEntryBlock(inputs, config.screening);
+    if (block && block.block_code !== "pool_entry_age_unavailable") {
+      return { pass: false, reason: block.reason, preflight: block };
+    }
+    deployContext.poolEntryPreflight = Object.freeze({ pool: freshPoolAddress, mint: detail.token_x?.address, ...inputs });
+  }
   const minTvl = numberOrNull(config.screening.minTvl);
   const maxTvl = numberOrNull(config.screening.maxTvl);
   if (tvl == null) {

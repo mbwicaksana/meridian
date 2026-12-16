@@ -29,6 +29,7 @@ const candidate = {
   quote: { organic: 44 },
   tvl: 12000,
   active_tvl: 9000,
+  timeframe: "30m",
   volume_window: 4300,
   fee_window: 90,
   fee_active_tvl_ratio: 1.25,
@@ -69,6 +70,9 @@ const tokenInfo = {
 };
 const screeningConfig = {
   source: "gmgn",
+  matureTokenRiskGuardEnabled: true,
+  highBaseFeeGuardEnabled: true,
+  feeActiveTvlPriorityEnabled: true,
   minTvl: 3000,
   maxVolatility: 10,
   rpcUrl: "https://secret-rpc.invalid/?api-key=SECRET_RPC",
@@ -93,6 +97,11 @@ const snapshot = buildFilterSnapshot({
 
 assert.equal(snapshot.schema_version, 1);
 assert.equal(snapshot.observed.fee_active_tvl_ratio, 1.25);
+assert.equal(snapshot.observed.pool_volume_active_tvl_pct, 4300 / 9000 * 100);
+assert.equal(snapshot.observed.pool_volume_timeframe, "30m");
+assert.equal(snapshot.thresholds.screening.matureTokenRiskGuardEnabled, true);
+assert.equal(snapshot.thresholds.screening.highBaseFeeGuardEnabled, true);
+assert.equal(snapshot.thresholds.screening.feeActiveTvlPriorityEnabled, true);
 assert.equal(snapshot.observed.jupiter_bot_holder_pct, 10.5);
 assert.equal(snapshot.observed.gmgn_bot_degen_pct, 12);
 assert.equal(snapshot.observed.okx_bundle_holding_pct, 7);

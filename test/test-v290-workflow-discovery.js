@@ -3,6 +3,9 @@ import fs from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import * as entryPolicy from "../pool-entry-policy.js";
+import * as entryChecks from "../entry-tightening.js";
+import * as organicScore from "../organic-score.js";
 
 const source = fs.readFileSync(new URL("../tools/screening.js", import.meta.url), "utf8");
 const banned = () => Object.assign(new Error("private provider response"), {
@@ -21,6 +24,9 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
     fetch: overrides.fetch, process: { env: {} } });
   const mocks = {
     "../config.js": { config },
+    "../pool-entry-policy.js": entryPolicy,
+    "../entry-tightening.js": entryChecks,
+    "../organic-score.js": organicScore,
     "../token-blacklist.js": { isBlacklisted: mint => mint === "blacklisted" },
     "../dev-blocklist.js": { isDevBlocked: dev => dev === "blocked", getBlockedDevs: () => ({}) },
     "../logger.js": { log() {} },
@@ -84,6 +90,29 @@ test("cron/manual/opportunity/force-fresh honor ban even with a warm cache", asy
 
 const reviewCandidate = { pool: "review-pool", name: "SYN", base: { mint: "review-mint" }, tvl: 10000,
   volatility: 3, bin_step: 100, gmgn_score: 10, fee_active_tvl_ratio: 1 };
+
+test("R/B exclusions precede shortlist truncation; a priority pool beats a higher GMGN score", async () => {
+  const sample = { ...reviewCandidate, timeframe: '30m', volume_window: 1000, active_tvl: 2000, token_age_hours: 24, fee_pct: 1 };
+  const pools = [
+    {...sample, pool:'risk', token_age_hours:168, gmgn_score:50000},
+    {...sample, pool:'high-fee', volume_window:999, fee_pct:5, gmgn_score:40000},
+    {...sample, pool:'missing', volume_window:null, volume:20000},
+    {...sample, pool:'fallback', fee_active_tvl_ratio:8, gmgn_score:30000},
+    {...sample, pool:'preferred', fee_active_tvl_ratio:1.01},
+  ];
+  const {api, config} = await fixture(async () => ({total:pools.length, pools}));
+  Object.assign(config.screening, {matureTokenRiskGuardEnabled:true, highBaseFeeGuardEnabled:true,
+    feeActiveTvlPriorityEnabled:true, minFeeActiveTvlRatio:0.4, maxFeeActiveTvlRatio:8});
+  const first = await api.getTopCandidates({limit:1});
+  assert.equal(first.candidates[0].pool, 'preferred');
+  assert.deepEqual(Array.from(first.all_filtered, item => item.stage), [6,6,6]);
+  assert.match(first.all_filtered[0].reason,/Filter R/);
+  assert.match(first.all_filtered[1].reason,/Filter B/);
+  assert.match(first.all_filtered[2].reason,/unavailable/);
+  config.screening.feeActiveTvlPriorityEnabled = false;
+  assert.throws(() => api.assertCandidateGenerationCurrent(first, {cooldown_epoch:0}), {code:'deferred_superseded'});
+  assert.equal((await api.getTopCandidates({limit:1})).candidates[0].pool,'fallback');
+});
 
 test("completion contract: cached generation never renews completion or raw observation times", async () => {
   let clock = Date.now();

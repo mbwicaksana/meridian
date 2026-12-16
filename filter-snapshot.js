@@ -1,4 +1,7 @@
+import { volumeActiveTvlPct } from "./pool-entry-policy.js";
+
 const SCREENING_THRESHOLD_KEYS = Object.freeze([
+  "matureTokenRiskGuardEnabled", "highBaseFeeGuardEnabled", "feeActiveTvlPriorityEnabled",
   "source", "excludeHighSupplyConcentration", "minFeeActiveTvlRatio", "maxFeeActiveTvlRatio",
   "minTvl", "maxTvl", "minVolume", "minPoolVolume", "stopLossCooldownMinutes", "minOrganic", "minQuoteOrganic", "minHolders",
   "minMcap", "maxMcap", "minBinStep", "maxBinStep", "minVolatility", "maxVolatility",
@@ -18,6 +21,7 @@ const GMGN_THRESHOLD_KEYS = Object.freeze([
 ]);
 
 const OBSERVED_KEYS = Object.freeze([
+  "pool_volume_active_tvl_pct", "pool_volume_timeframe",
   "tvl", "active_tvl", "pool_volume_window_usd", "pool_fee_window_usd", "fee_active_tvl_ratio",
   "volatility", "volatility_timeframe", "bin_step", "base_fee_pct", "organic_score",
   "quote_organic_score", "market_cap", "holders", "token_age_hours", "jupiter_global_fees_sol",
@@ -126,6 +130,8 @@ export function buildFilterSnapshot({
       tvl: finite(pool.tvl),
       active_tvl: finite(pool.active_tvl),
       pool_volume_window_usd: finite(pool.volume_window),
+      pool_volume_active_tvl_pct: volumeActiveTvlPct(pool),
+      pool_volume_timeframe: boundedString(pool.timeframe, 12),
       pool_fee_window_usd: finite(pool.fee_window),
       fee_active_tvl_ratio: finite(pool.fee_active_tvl_ratio, pool.fee_tvl_ratio),
       volatility: finite(pool.volatility),

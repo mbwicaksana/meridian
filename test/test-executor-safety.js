@@ -49,6 +49,7 @@ function makePoolDetail(overrides = {}) {
     pool_address: FAKE_POOL_ADDRESS,
     tvl: 50000,
     active_tvl: 50000,
+    fee_pct: 2,
     fee_active_tvl_ratio: 1.5,
     volume: 5000,
     token_x: { address: "TestBaseMint", organic_score: 100 },
