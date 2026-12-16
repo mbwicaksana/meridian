@@ -251,6 +251,7 @@ function readEntryPolicy(raw) {
 }
 
 export const config = {
+  volumeShadowRetry: u.volumeShadowRetry,
   youngTokenRiskSizing: u.youngTokenRiskSizing,
   gradualBidAskFlip: u.gradualBidAskFlip,
   screeningBlackout: validateScreeningBlackoutConfig(u),
@@ -588,6 +589,7 @@ export function reloadManagementConfig() {
     const fresh = readJsonIfExists(USER_CONFIG_PATH);
     const r = config.risk;
     Object.assign(config.screening, readEntryPolicy(fresh));
+    config.volumeShadowRetry = fresh.volumeShadowRetry;
     r.activePositionTierSizingEnabled = fresh.activePositionTierSizingEnabled ?? false;
     r.maxPositions = fresh.maxPositions ?? 4;
     const m = config.management;
@@ -685,6 +687,7 @@ export function reloadScreeningThresholds() {
     if (Number.isFinite(fresh.minPoolVolume) && fresh.minPoolVolume >= 0) s.minPoolVolume = fresh.minPoolVolume;
     if (Number.isFinite(fresh.stopLossCooldownMinutes) && fresh.stopLossCooldownMinutes >= 0) s.stopLossCooldownMinutes = fresh.stopLossCooldownMinutes;
     Object.assign(s, readEntryPolicy(fresh));
+    config.volumeShadowRetry = fresh.volumeShadowRetry;
     if (fresh.maxFeeActiveTvlRatio !== undefined) s.maxFeeActiveTvlRatio = fresh.maxFeeActiveTvlRatio;
     if (fresh.minTokenFeesSol  != null) s.minTokenFeesSol  = fresh.minTokenFeesSol;
     if (fresh.maxTop10Pct      != null) s.maxTop10Pct      = fresh.maxTop10Pct;

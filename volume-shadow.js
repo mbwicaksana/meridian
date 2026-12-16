@@ -59,7 +59,7 @@ const emptyWindow = {
 };
 export const VOLUME_SHADOW_KEYS = Object.freeze([
   ...names.map(verdictKey), 'token_volume_5m_source',
-  'volume_shadow_status', 'token_volume_5m_usd', 'token_volume_rank_at',
+  'volume_shadow_status', 'volume_shadow_retries', 'token_volume_5m_usd', 'token_volume_rank_at',
   'token_volume_mcap_pct_5m', 'pool_volume_observed_at', 'token_volume_window_end',
   ...Object.keys(emptyWindow),
 ]);
@@ -171,21 +171,50 @@ export async function checkVolumeEntry({ candidate, policy, request, context, ca
   return { observed, block: volumeBlock(observed, policy) };
 }
 
-export async function collectVolumeShadow({ snapshot, position, pool, mint, attemptId, request, save, log }) {
-  const o = snapshot?.observed;
+function retryOffsets(retry) {
+  if (retry?.enabled !== true) return [];
+  const { maxRetries = 2, retryDelaysSec = [5, 15] } = retry;
+  if (!Number.isInteger(maxRetries) || maxRetries < 1 || maxRetries > 2 ||
+      !Array.isArray(retryDelaysSec) || retryDelaysSec.length < maxRetries) return [];
+  const offsets = retryDelaysSec.slice(0, maxRetries);
+  return offsets.every((s, i) => Number.isInteger(s) && s > (offsets[i-1] ?? 0) && s <= 60) ? offsets : [];
+}
+
+const backgroundWait = ms => new Promise(resolve => setTimeout(resolve, ms).unref());
+
+export async function collectVolumeShadow({ snapshot, position, pool, mint, attemptId, request, save, log,
+  retry, isPending, wait = backgroundWait, now = Date.now }) {
+  const o = { ...snapshot?.observed };
   if (snapshot?.pool !== pool || snapshot?.base_mint !== mint || !mint || !attemptId ||
       o?.volume_shadow_status !== 'pending' || o.pool_volume_timeframe !== '30m') return;
   const end = Date.parse(o.token_volume_window_end);
-  if (!Number.isFinite(end) || end > Date.parse(snapshot.captured_at) || end > Date.now()) return;
+  const started = now();
+  if (!Number.isFinite(end) || !(end <= Date.parse(snapshot.captured_at)) || end > started) return;
   const policy = snapshot.thresholds?.screening?.volumeRatioPolicy ?? legacy;
   if (!needsWindow(policy, 'shadow') || needsWindow(policy, 'live')) return;
-  let result;
-  try {
-    result = await readVolumeWindow({ mint, observed:o, request, policy, context:{consumer:'volume_shadow'} });
-  } catch (error) {
-    result = { ...emptyWindow, volume_shadow_status: error?.code === 'gmgn_admission_busy' ? 'provider_busy' : 'unavailable' };
+  const identity = { position, pool, mint, attemptId, capturedAt:snapshot.captured_at };
+  const offsets = retryOffsets(retry);
+  let result, retries = 0;
+  // No lease is held between attempts. The shared gate admits shadow only when idle.
+  for (;;) {
+    try {
+      result = await readVolumeWindow({ mint, observed:o, request, policy, now, context:{consumer:'volume_shadow'} });
+      break;
+    } catch (error) {
+      const busy = error?.code === 'gmgn_admission_busy';
+      if (!busy || retries >= offsets.length || !isPending) {
+        result = { ...emptyWindow, volume_shadow_status:busy ? 'provider_busy' : 'unavailable' };
+        break;
+      }
+      const delay = offsets[retries];
+      log('volume_shadow_retry', JSON.stringify({ position, retry:retries+1, offset_sec:delay, reason:'provider_busy' }));
+      await wait(Math.max(0, started + delay * 1000 - now()));
+      if (!isPending(identity)) return;
+      retries++;
+    }
   }
-  const saved = save({ position, pool, mint, attemptId, capturedAt: snapshot.captured_at }, result);
+  result.volume_shadow_retries = retries;
+  const saved = save(identity, result);
   log('volume_shadow', JSON.stringify({ position, pool, mint, saved, ...Object.fromEntries(
     VOLUME_SHADOW_KEYS.map(key => [key, Object.hasOwn(result, key) ? result[key] : o[key]])) }));
 }

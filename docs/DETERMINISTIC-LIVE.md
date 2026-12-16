@@ -117,7 +117,7 @@ Meteora pool volume with the GMGN 30-minute token volume. These are percentage
 points. Existing `signal_snapshot.volume` remains pool volume.
 
 If 30m rules are shadow-only, after a confirmed entry one asynchronous GMGN
-kline request can run when the shared gate is idle (5s budget, no retries).
+kline request can run when the shared gate is idle (5s budget, no transport retries).
 If either 30m rule is live, both use the same pre-entry window. With both 30m
 rules off there is no volume kline request. `token_volume_30m_usd` sums 30
 unique completed 1-minute candles ending at the minute boundary at or before
@@ -125,6 +125,20 @@ pool observation. The rolling pool observation and minute boundary can differ
 by <60s, and provider coverage can differ. Timestamps and candle count are
 retained. Missing inputs remain null; `volume_shadow_status` records coverage.
 Shares over 100% are flagged and excluded from share statistics, never clipped.
+
+Optional `user-config.json` setting (off when omitted):
+
+```json
+{"volumeShadowRetry":{"enabled":true,"maxRetries":2,"retryDelaysSec":[5,15]}}
+```
+
+Only `provider_busy` schedules another background admission attempt. Delays are
+offsets from the first attempt (not cumulative), increasing whole seconds from
+1 to 60, with at most two retries. Invalid schedules disable retries. Each attempt
+uses the original pre-entry window and yields to queued traffic and recovery.
+Retries stop on close, position replacement, missing evidence, rate limits and
+other errors. `volume_shadow_retries` counts retries actually attempted. Timers
+are in memory and do not survive a restart.
 
 Run `node scripts/volume-shadow-report.js` (optional `--json`) to group new
 authoritative closes by ratio, LOW_YIELD, stop loss, settled PnL %, profit

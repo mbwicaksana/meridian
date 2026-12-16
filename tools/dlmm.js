@@ -42,6 +42,7 @@ import {
 import { log } from "../logger.js";
 import {
   trackPosition,
+  isVolumeShadowPending,
   saveVolumeShadow,
   repairTrackedDeployMetadata,
   projectReconciledTrackedPosition,
@@ -3148,6 +3149,7 @@ async function deployPositionUnlocked({
     if (!tracked) throw Object.assign(new Error("Finalized deploy could not be projected into local position state."), { block_code: "finalized_deploy_projection_failed" });
     if (filterSnapshot?.thresholds?.screening?.volumeRatioShadowEnabled && filterSnapshot.observed?.volume_shadow_status) {
       void collectVolumeShadow({ snapshot: filterSnapshot, position: positionAddress, pool: pool_address,
+        retry: config.volumeShadowRetry, isPending: isVolumeShadowPending,
         mint: baseMint, attemptId, request: gmgnFetch, save: saveVolumeShadow, log })
         .catch(() => log('volume_shadow', `Observation unavailable for ${positionAddress}`));
     }
