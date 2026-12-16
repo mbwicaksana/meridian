@@ -8,6 +8,30 @@ Canonical sizing is used; no explicit amount is supplied. One attempt per cycle
 is the conservative limit: blocked/pending/ambiguous results do not trigger a
 fallback order. This intentionally defers the PRD's optional three-attempt fallback.
 
+## Adaptive Bollinger bands for 15-minute entries
+
+Merge these keys into the existing `chartIndicators` object in `user-config.json`:
+
+```json
+{
+  "adaptiveBollingerEnabled": true,
+  "minIndicatorCandles": 16,
+  "bollingerPeriod": 20
+}
+```
+
+The switch defaults to `false`. When enabled, GMGN Stage 4 and the 15-minute
+entry confirmation (except Fibonacci presets) use closed OHLC from Meridian.
+Stage 4 can also use GeckoTerminal or GMGN, one provider at a time. Each
+series must end at the last closed 15-minute bucket. A gap cuts the usable
+history short; a forming candle never counts. The minimum must be an integer
+from 10 (ATR warmup) through the configured period, which is capped at 298.
+RSI also requires `rsiLength + 1` candles. With the settings above and RSI 2,
+Stage 4 defers below 16 bars across all sources, uses BB16–19 on short
+histories and BB20 from 20 bars onward. `candles` still sets the requested
+history length. Inspect `count`, `lastCandle`, `bollingerPeriod` and `decision`
+in the GMGN screening log. Restart the runtime after editing these settings.
+
 ## Optional pool entry policy
 
 Set these booleans in the server's local `user-config.json` to enable the

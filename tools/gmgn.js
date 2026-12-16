@@ -7,7 +7,7 @@ import { config } from "../config.js";
 import { log } from "../logger.js";
 import { fetchChartIndicatorsForMint } from "./chart-indicators.js";
 import { indicatorFailureReason } from "../indicator-evidence.js";
-import { fromClosedCandles } from '../fallback-indicators.js';
+import { closed15mEnd, fromClosedCandles } from '../fallback-indicators.js';
 import { normalizeGmgnTokenAgeEvidence } from "../deploy-sizing.js";
 import { createGmgnAdmission, parseGmgnCooldown } from "../gmgn-admission.js";
 
@@ -1182,11 +1182,11 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
 async function checkBounceSetup(mint, context = {}, entry) {
   const interval = String(config.gmgn.indicatorInterval || "15_MINUTE").trim().toUpperCase();
   let payload, source='meridian', reason=null;
-  try { payload=await contextRead(signal => fetchChartIndicatorsForMint(mint, { ...context, interval, signal }), context); }
+  try { payload=await contextRead(signal => fetchChartIndicatorsForMint(mint, { ...context, interval, signal, closedEntry: true }), context); }
   catch(error) {
-    if(isGmgnDeferred(error)||interval!=='15_MINUTE'||!entry) throw error;
+    if(isGmgnDeferred(error)||error?.code==='INDICATOR_CONFIG_INVALID'||interval!=='15_MINUTE'||!entry) throw error;
     reason=indicatorFailureReason(error);
-    const end=Math.floor(Date.now()/900000)*900, length=config.indicators.rsiLength??2;
+    const end=closed15mEnd(), length=config.indicators.rsiLength??2;
     try {
       entry.selectedPool=await pickBestPool(entry.topPools,entry.token,context);
       const pool=entry.selectedPool.pool;
@@ -1198,21 +1198,25 @@ async function checkBounceSetup(mint, context = {}, entry) {
         return res.json();
       },context);
       if(body.meta?.base?.address!==mint || body.meta?.quote?.address!=='So11111111111111111111111111111111111111112') throw Error('Gecko pair mismatch');
-      source='gecko';payload=fromClosedCandles(body.data.attributes.ohlcv_list,end,length);
+      source='gecko';payload=fromClosedCandles(body.data.attributes.ohlcv_list,end,length,config.indicators);
     } catch(e) {
       if(isGmgnDeferred(e)) throw e;
       reason+=`; Gecko: ${safeFilteredReason(e.message)}`;
       source='gmgn';
       try {
-        const raw=await gmgnFetch('/v1/market/token_kline',{...context,params:{chain:'sol',address:mint,resolution:'15m',from:end-298*900,to:end}});
+        const raw=await gmgnFetch('/v1/market/token_kline',{...context,params:{chain:'sol',address:mint,resolution:'15m',from:(end-298*900)*1000,to:end*1000}});
         const rows=unwrapList(raw,['list'],true).map(x=>[Number(x.time)>1e12?Number(x.time)/1000:Number(x.time),x.open,x.high,x.low,x.close]);
-        payload=fromClosedCandles(rows,end,length);
+        payload=fromClosedCandles(rows,end,length,config.indicators);
       } catch(last) {
         log('gmgn',JSON.stringify({mint,source,reason,lastCandle:null,count:null,decision:'defer',error:safeFilteredReason(last.message)}));throw last;
       }
     }
   }
   const latest = payload?.latest || {};
+  if (interval === '15_MINUTE' && config.indicators?.adaptiveBollingerEnabled === true &&
+      latest.candle?.time !== closed15mEnd() - 900) {
+    throw Object.assign(new Error('Indicator window changed'), {code: 'INDICATOR_RESPONSE_INVALID'});
+  }
   const st = latest?.supertrend || {};
   const stValue = Number(st.value) || 0;
   const stDirection = String(st.direction || "").toLowerCase();
@@ -1262,7 +1266,7 @@ async function checkBounceSetup(mint, context = {}, entry) {
   if (rules.requireBbPosition != null && bbPosition !== rules.requireBbPosition)
     reasons.push(`BB position ${bbPosition} != required ${rules.requireBbPosition}`);
 
-  log('gmgn',JSON.stringify({mint,source,reason,lastCandle:latest.candle?.time,count:payload.candles?.length,decision:reasons.length?'reject':'pass'}));
+  log('gmgn',JSON.stringify({mint,source,reason,lastCandle:latest.candle?.time,count:payload.candles?.length,bollingerPeriod:bb.period,decision:reasons.length?'reject':'pass'}));
   return {
     passed: reasons.length === 0,
     reasons,

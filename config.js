@@ -535,6 +535,9 @@ export const config = {
     entryPreset: indicatorUserConfig.entryPreset ?? "supertrend_break",
     exitPreset: indicatorUserConfig.exitPreset ?? "supertrend_break",
     rsiLength: indicatorUserConfig.rsiLength ?? 2,
+    adaptiveBollingerEnabled: indicatorUserConfig.adaptiveBollingerEnabled ?? false,
+    minIndicatorCandles: indicatorUserConfig.minIndicatorCandles ?? 16,
+    bollingerPeriod: indicatorUserConfig.bollingerPeriod ?? 20,
     intervals: Array.isArray(indicatorUserConfig.intervals)
       ? indicatorUserConfig.intervals
       : ["5_MINUTE"],

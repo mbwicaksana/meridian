@@ -35,6 +35,10 @@ export function validateIndicatorEvidence(payload) {
 }
 
 export function indicatorFailureReason(error) {
+  if (error?.code === 'INDICATOR_CONFIG_INVALID') return 'Invalid Bollinger configuration';
+  if (error?.code === 'INDICATOR_HISTORY_SHORT' && Number.isInteger(error.available) && Number.isInteger(error.required)) {
+    return `Insufficient contiguous closed candles: ${error.available}/${error.required}`;
+  }
   if (["INDICATOR_FIELD_MISSING", "INDICATOR_FIELD_INVALID"].includes(error?.code)) return error.message;
   if (error?.name === "TimeoutError") return "Indicator request timed out";
   if (error?.name === "AbortError") return "Indicator request cancelled";

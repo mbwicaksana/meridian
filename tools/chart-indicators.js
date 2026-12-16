@@ -1,6 +1,7 @@
 import { config } from "../config.js";
 import { log } from "../logger.js";
 import { indicatorNumber, validateIndicatorEvidence } from "../indicator-evidence.js";
+import { closed15mEnd, fromClosedCandles } from "../fallback-indicators.js";
 
 const DEFAULT_INTERVALS = ["5_MINUTE"];
 const DEFAULT_CANDLES = 298;
@@ -217,6 +218,7 @@ export async function fetchChartIndicatorsForMint(
     interval,
     candles = config.indicators.candles ?? DEFAULT_CANDLES,
     rsiLength = config.indicators.rsiLength ?? 2,
+    closedEntry = false,
     refresh = false,
     signal,
   } = {},
@@ -250,6 +252,18 @@ export async function fetchChartIndicatorsForMint(
     error.status = res.status;
     throw error;
   }
+  if (closedEntry && normalizedInterval === "15_MINUTE" && config.indicators.adaptiveBollingerEnabled === true) {
+    // The API's latest candle can still be open, and the first 19 bands can be null.
+    const end = closed15mEnd();
+    const fetchedAt = payload?.meta?.fetchedAt;
+    if (payload?.mint !== mint || payload.interval !== normalizedInterval ||
+        payload.meta?.stale === true || !Array.isArray(payload.candles) ||
+        (fetchedAt != null && (!Number.isFinite(fetchedAt) || fetchedAt < end * 1000))) {
+      throw Object.assign(new Error("Invalid indicator candle source"), { code: "INDICATOR_RESPONSE_INVALID" });
+    }
+    const rows = payload.candles.map(c => [c?.time, c?.open, c?.high, c?.low, c?.close]);
+    return fromClosedCandles(rows, end, rsiLength, config.indicators);
+  }
   return validateIndicatorEvidence(payload);
 }
 
@@ -272,7 +286,9 @@ export async function confirmIndicatorPreset({
   const results = [];
   for (const interval of targets) {
     try {
-      const payload = await fetchChartIndicatorsForMint(mint, { interval, refresh });
+      const payload = await fetchChartIndicatorsForMint(mint, {
+        interval, refresh, closedEntry: side === "entry" && !preset.startsWith("fibo_"),
+      });
       const evaluation = evaluatePreset(side, preset, payload);
       results.push({
         interval,
