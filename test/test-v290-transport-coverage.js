@@ -11,6 +11,7 @@ import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
 import * as indicatorEvidence from "../indicator-evidence.js";
 import * as fallbackIndicators from "../fallback-indicators.js";
+import * as volumes from '../volume-shadow.js';
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 2));
 async function until(check) {
@@ -67,6 +68,7 @@ async function fixture(t, { count = 20, hold, holdPost = false, mutate } = {}) {
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
     "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    "../volume-shadow.js": volumes,
     "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
     "../fallback-indicators.js": fallbackIndicators,
     "../config.js": { config: data.config }, "../logger.js": { log() {} },

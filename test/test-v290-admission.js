@@ -66,6 +66,26 @@ test('empty bucket, shared weighted reservations, FIFO, spacing and no failure r
   await (await pending).release({ type: 'success' });
 });
 
+test('kline shadow uses two credits, never queues or competes for recovery', async t => {
+  const h = await fixture(t), a = h.make(), b = h.make();
+  const shadow = () => b.acquire({ weight: 2, minDelayMs: 2500, caller: 'volume_shadow' });
+  await a.status();
+  await assert.rejects(shadow(), {code:'gmgn_admission_busy'});
+  h.advance(2500);
+  const lease = await shadow();
+  assert.equal((await a.status()).tokens, 3);
+  await assert.rejects(shadow(), {code:'gmgn_admission_busy'});
+  assert.equal((await a.status()).queued, 0);
+  await lease.release({type:'success'});
+  await a.defer({ retry_at:h.now()+60000, source:'body_reset_at' });
+  await assert.rejects(shadow(), {code:'deferred_rate_limit'});
+  h.advance(61000);
+  await assert.rejects(shadow(), {code:'gmgn_admission_busy'});
+  const probe = await a.acquire({weight:1,minDelayMs:0});
+  assert.equal(probe.probe, true);
+  await probe.release({type:'success'});
+});
+
 test('cooldown is immediate and persistent; only one probe can reopen', async t => {
   const h = await fixture(t), a = h.make(), b = h.make();
   await a.status(); h.advance(1250);
@@ -120,7 +140,7 @@ test('cancellation, deadlines, bounded queue, invalid delay and ignoring transpo
   for (const minDelayMs of [NaN, Infinity, -1, '0', null]) {
     await assert.rejects(gate.acquire({ weight: 1, minDelayMs }), { code: 'gmgn_admission_config' });
   }
-  await assert.rejects(gate.acquire({ weight: 2, minDelayMs: 0 }), { code: 'gmgn_admission_config' });
+  await assert.rejects(gate.acquire({ weight: 4, minDelayMs: 0 }), { code: 'gmgn_admission_config' });
   const controller = new AbortController();
   const pending = gate.acquire({ weight: 5, minDelayMs: 0, signal: controller.signal });
   const cancelled = assert.rejects(pending, { code: 'gmgn_admission_cancelled' });

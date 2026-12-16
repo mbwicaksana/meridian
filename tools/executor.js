@@ -476,7 +476,8 @@ async function validateDeployPoolThresholds(args, deployContext) {
     if (block && block.block_code !== "pool_entry_age_unavailable") {
       return { pass: false, reason: block.reason, preflight: block };
     }
-    deployContext.poolEntryPreflight = Object.freeze({ pool: freshPoolAddress, mint: detail.token_x?.address, ...inputs });
+    deployContext.poolEntryPreflight = Object.freeze({ pool: freshPoolAddress, mint: detail.token_x?.address,
+      observedAt:receipt.receivedAt, ...inputs });
   }
   const minTvl = numberOrNull(config.screening.minTvl);
   const maxTvl = numberOrNull(config.screening.maxTvl);

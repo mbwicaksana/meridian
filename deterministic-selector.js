@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { feePriority, feeWithinBounds, poolEntryBlock } from "./pool-entry-policy.js";
+import { volumeBlock } from './volume-shadow.js';
 
 export const SELECTOR_POLICY = "DETERMINISTIC_ENTRY_V2";
 function canonical(value) {
@@ -22,7 +23,8 @@ export function selectDeterministicCandidate({ candidates, settings, opportunity
     const invalid = Object.keys(values).filter(k => !finite(values[k]));
     const reason = !address(pool) || !address(mint) ? "invalid_identity" : counts.get(pool) > 1 ? "duplicate_pool"
       : invalid.length ? `missing_or_invalid_${invalid.join("_")}` : Number(values.organic) > 100 ? "invalid_organic"
-      : !feeWithinBounds(values.fee, screening) ? "fee_active_tvl_out_of_bounds" : poolEntryBlock(p, screening)?.block_code;
+      : !feeWithinBounds(values.fee, screening) ? "fee_active_tvl_out_of_bounds" : poolEntryBlock(p, screening)?.block_code
+        ?? (screening?.volumeRatioLiveEnabled ? volumeBlock(p.volume_observation ?? {}, screening.volumeRatioPolicy)?.block_code : null);
     if (reason) { rejected.push({ pool: typeof pool === "string" ? pool : null, reason }); continue; }
     ranked.push({ pool, mint, fee: Number(values.fee), volume: Number(values.volume), organic: Number(values.organic) });
   }

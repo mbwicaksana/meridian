@@ -164,6 +164,7 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
   maxTokenAgeHours = null,
   minDeployTokenAgeHours = 6,
   ageAwareSizingEnabled = true,
+  firstExposureSizing = { enabled:true, tokenAgeHoursBelow:24, sizeMultiplier:0.5 },
 } = {}) {
   const explicitOverride = explicitAmountSol !== null;
   const canonicalStatus = explicitOverride ? null : canonicalSizing?.status ?? null;
@@ -251,6 +252,12 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
   }
   if (maxTokenAgeHours != null && tokenAgeHours > maxTokenAgeHours) return blocked("token_above_maximum_age");
 
+  if (typeof firstExposureSizing?.enabled !== 'boolean' || !validNumber(firstExposureSizing.tokenAgeHoursBelow, {positive:true}) ||
+      !validNumber(firstExposureSizing.sizeMultiplier, {positive:true}) || firstExposureSizing.sizeMultiplier > 1 ||
+      exactCents(firstExposureSizing.sizeMultiplier) == null) return blocked('sizing_config_invalid');
+  const reduce = firstExposureSizing.enabled && !explicitOverride && exposureClassification === 'first' &&
+    tokenAgeHours < firstExposureSizing.tokenAgeHoursBelow;
+  const multiplier = reduce ? firstExposureSizing.sizeMultiplier : 1;
   const classified = {
     ...base,
     exposure_classification: exposureClassification,
@@ -260,8 +267,8 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
     age_observed_at: new Date(observedMs).toISOString(),
     authorized_at: new Date(authorizedMs).toISOString(),
     age_tier: null,
-    multiplier: !explicitOverride && exposureClassification === "first" && tokenAgeHours < 24 ? 0.5 : 1,
-    multiplier_numerator: !explicitOverride && exposureClassification === "first" && tokenAgeHours < 24 ? 50 : 100,
+    multiplier,
+    multiplier_numerator: exactCents(multiplier),
   };
 
   if (minimumCents === null) return { ...classified, status: "blocked", block_code: "sizing_config_invalid" };

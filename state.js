@@ -638,6 +638,24 @@ export function trackPosition({
   return true;
 }
 
+// Only finish the pending observation of this exact confirmed entry. Never re-track
+// a position, replace another snapshot, or touch a close already in progress.
+export function saveVolumeShadow({ position, pool, mint, attemptId, capturedAt }, result) {
+  const state = load();
+  const pos = state.positions[position];
+  const snapshot = pos?.filter_snapshot;
+  if (!pos || pos.closed || pos.close_intent_active || pos.pending_close_trigger ||
+      !attemptId || pos.exposure_attempt_id !== attemptId || pos.pool !== pool || pos.base_mint !== mint ||
+      snapshot?.pool !== pool || snapshot.base_mint !== mint || snapshot.captured_at !== capturedAt ||
+      snapshot.observed?.volume_shadow_status !== 'pending') return false;
+  const o = snapshot.observed;
+  for (const key of ['volume_shadow_status', 'token_volume_fetched_at', 'token_volume_30m_candles',
+    'token_volume_mcap_30m_would_reject', 'pool_token_volume_share_30m_would_reject',
+    'token_volume_30m_usd', 'token_volume_mcap_pct_30m', 'pool_token_volume_share_pct_30m']) o[key] = result[key] ?? null;
+  save(state);
+  return true;
+}
+
 export function repairTrackedDeployMetadata(position, values = {}) {
   const state = load();
   const existing = state.positions[position];

@@ -1,7 +1,9 @@
-import { volumeActiveTvlPct } from "./pool-entry-policy.js";
+import { ENTRY_DEFAULTS, volumeActiveTvlPct } from "./pool-entry-policy.js";
+import { initialVolumeShadow, volumePolicy, VOLUME_SHADOW_KEYS } from "./volume-shadow.js";
 
 const SCREENING_THRESHOLD_KEYS = Object.freeze([
   "matureTokenRiskGuardEnabled", "highBaseFeeGuardEnabled", "feeActiveTvlPriorityEnabled",
+  "volumeRatioShadowEnabled", "volumeRatioPolicy", "firstExposureSizing", ...Object.keys(ENTRY_DEFAULTS),
   "source", "excludeHighSupplyConcentration", "minFeeActiveTvlRatio", "maxFeeActiveTvlRatio",
   "minTvl", "maxTvl", "minVolume", "minPoolVolume", "stopLossCooldownMinutes", "minOrganic", "minQuoteOrganic", "minHolders",
   "minMcap", "maxMcap", "minBinStep", "maxBinStep", "minVolatility", "maxVolatility",
@@ -21,6 +23,8 @@ const GMGN_THRESHOLD_KEYS = Object.freeze([
 ]);
 
 const OBSERVED_KEYS = Object.freeze([
+  ...VOLUME_SHADOW_KEYS,
+  'live_volume_checked_at', 'live_token_volume_mcap_pct_5m', 'live_token_volume_mcap_pct_30m', 'live_pool_token_volume_share_pct_30m',
   "pool_volume_active_tvl_pct", "pool_volume_timeframe",
   "tvl", "active_tvl", "pool_volume_window_usd", "pool_fee_window_usd", "fee_active_tvl_ratio",
   "volatility", "volatility_timeframe", "bin_step", "base_fee_pct", "organic_score",
@@ -86,6 +90,15 @@ function pickThresholds(source, keys) {
       picked[key] = value.slice(0, 50).map((item) => boundedString(item, 80)).filter(Boolean);
       continue;
     }
+    if (key === 'volumeRatioPolicy') {
+      picked[key] = volumePolicy(value);
+      continue;
+    }
+    if (key === 'firstExposureSizing') {
+      const {enabled, tokenAgeHoursBelow, sizeMultiplier} = value;
+      picked[key] = {enabled, tokenAgeHoursBelow, sizeMultiplier};
+      continue;
+    }
     if (key === "indicatorRules") {
       picked[key] = Object.fromEntries(Object.entries(value)
         .filter(([ruleKey, ruleValue]) => INDICATOR_RULE_KEYS.has(ruleKey) && (ruleValue == null || ["boolean", "number"].includes(typeof ruleValue))));
@@ -118,6 +131,15 @@ export function buildFilterSnapshot({
   const audit = ti.audit || {};
   const captured = new Date(capturedAt);
   if (!pool.pool || !Number.isFinite(captured.getTime())) return null;
+  let volume = {};
+  if ((screeningConfig.volumeRatioShadowEnabled || screeningConfig.volumeRatioLiveEnabled) && pool.gmgn === true) {
+    volume = initialVolumeShadow(pool, captured.getTime(), screeningConfig.volumeRatioPolicy);
+    if (screeningConfig.volumeRatioLiveEnabled && pool.volume_observation?.token_volume_window_end === volume.token_volume_window_end) {
+      for (const key of VOLUME_SHADOW_KEYS) {
+        if (Object.hasOwn(pool.volume_observation, key)) volume[key] = pool.volume_observation[key];
+      }
+    }
+  }
 
   return {
     schema_version: 1,
@@ -127,6 +149,7 @@ export function buildFilterSnapshot({
     base_mint: boundedString(pool.base?.mint ?? pool.base_mint),
     candidate_name: boundedString(pool.name),
     observed: {
+      ...volume,
       tvl: finite(pool.tvl),
       active_tvl: finite(pool.active_tvl),
       pool_volume_window_usd: finite(pool.volume_window),
@@ -207,6 +230,12 @@ export function cloneFilterSnapshot(snapshot) {
     || Object.keys(cloned.thresholds.gmgn.indicatorRules || {}).some((key) => !INDICATOR_RULE_KEYS.has(key))) {
     return null;
   }
+  const {volumeRatioPolicy: policy, firstExposureSizing: first} = cloned.thresholds.screening;
+  if (policy != null) {
+    try { volumePolicy(policy); } catch { return null; }
+  }
+  if (first != null && (typeof first.enabled !== 'boolean' || !Number.isFinite(first.tokenAgeHoursBelow) ||
+      !Number.isFinite(first.sizeMultiplier) || Object.keys(first).some(k => !['enabled','tokenAgeHoursBelow','sizeMultiplier'].includes(k)))) return null;
   return cloned;
 }
 

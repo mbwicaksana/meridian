@@ -59,6 +59,18 @@ function test(name, fn) {
   }
 }
 
+test('custom first-exposure cutoff, multiplier, floor and opt-out are independent of admission', () => {
+  const firstExposureSizing = {enabled:true, tokenAgeHoursBelow:36, sizeMultiplier:0.65};
+  const choose = (hours, count=0, patch={}) => decide({ageMs:hours*HOUR,count,canonicalAmount:1.27,
+    overrides:{ageAwareSizingEnabled:false,firstExposureSizing:{...firstExposureSizing,...patch}}});
+  assert.equal(choose(35).adjusted_amount_sol,0.82);
+  assert.equal(choose(36).adjusted_amount_sol,1.27);
+  assert.equal(choose(35,1).adjusted_amount_sol,1.27);
+  assert.equal(choose(10,0,{enabled:false}).adjusted_amount_sol,1.27);
+  assert.equal(choose(10,0,{sizeMultiplier:1.2}).block_code,'sizing_config_invalid');
+  assert.equal(choose(2).block_code,'token_below_minimum_age');
+});
+
 test("uses the stable policy identity and honors the configured minimum-age boundary", () => {
   const below = decide({ ageMs: 6 * HOUR - 1 });
   assert.equal(below.policy_id, BASE_MINT_AGE_SIZING_POLICY_ID);

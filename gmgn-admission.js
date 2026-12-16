@@ -77,11 +77,13 @@ function sleep(ms, signal) {
   });
 }
 
+const REQUEST_WEIGHTS = new Set([1, 2, 5]); // Includes token_kline (2).
+
 function validState(s) {
   const owner = o => o && Number.isSafeInteger(o.pid) && o.pid > 0 && typeof o.birth === 'string' && /^\d+$/.test(o.birth)
     && typeof o.boot === 'string' && o.boot.length > 0 && o.boot.length <= 128;
   const ticket = q => q && typeof q.id === 'string' && /^[a-f0-9-]{36}$/.test(q.id) && owner(q.owner)
-    && [1, 5].includes(q.weight) && finite(q.delay) && (q.deadline === null || finite(q.deadline))
+    && REQUEST_WEIGHTS.has(q.weight) && finite(q.delay) && (q.deadline === null || finite(q.deadline))
     && (q.remaining === null || finite(q.remaining));
   return s && [1, 2].includes(s.version)
     && (s.version === 1 || (Number.isSafeInteger(s.cooldown_epoch) && s.cooldown_epoch >= 0
@@ -332,7 +334,7 @@ export function createGmgnAdmission({ rootDir, partition, clock, random = Math.r
   }
 
   async function acquire({ weight, minDelayMs = 2500, signal, deadlineAt, getDeadlineAt, caller, expectedEpoch } = {}) {
-    if (![1, 5].includes(weight) || !finite(minDelayMs) || (deadlineAt !== undefined && !finite(deadlineAt))
+    if (!REQUEST_WEIGHTS.has(weight) || !finite(minDelayMs) || (deadlineAt !== undefined && !finite(deadlineAt))
       || (getDeadlineAt !== undefined && (typeof getDeadlineAt !== 'function' || deadlineAt !== undefined))
       || (expectedEpoch !== undefined && (!Number.isSafeInteger(expectedEpoch) || expectedEpoch < 0))
       || (signal !== undefined && !(signal instanceof AbortSignal))) throw error('gmgn_admission_config');
@@ -359,6 +361,11 @@ export function createGmgnAdmission({ rootDir, partition, clock, random = Math.r
           const rejection = blocked(s);
           if (rejection) { s.queue = s.queue.filter(q => q.id !== id); return { rejection }; }
           if (expectedEpoch !== undefined && expectedEpoch !== s.cooldown_epoch) return { rejection: error('gmgn_admission_superseded') };
+          // Optional post-deploy telemetry never queues ahead of trading or takes a recovery probe.
+          const wait = Math.max(s.spacing, s.age === null ? 0 : minDelayMs - s.age, (weight - s.tokens) * 250, 0);
+          if (caller === 'volume_shadow' && (s.active || s.queue.length || s.recovery || wait > 0)) {
+            return { rejection: error('gmgn_admission_busy') };
+          }
           let ticket = s.queue.find(q => q.id === id);
           if (!ticket) {
             if (queued) return { rejection: error('gmgn_admission_deadline') };
@@ -366,7 +373,6 @@ export function createGmgnAdmission({ rootDir, partition, clock, random = Math.r
             ticket = { id, owner: identity, weight, delay: minDelayMs, deadline: deadlineAt ?? null, remaining };
             s.queue.push(ticket);
           }
-          const wait = Math.max(s.spacing, s.age === null ? 0 : minDelayMs - s.age, (weight - s.tokens) * 250, 0);
           if (s.queue[0].id !== id || s.active) return { wait: pollMs };
           if (wait > 0) return { wait: Math.min(pollMs, Math.max(1, Math.ceil(wait))) };
           s.queue.shift();

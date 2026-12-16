@@ -26,6 +26,16 @@ const candidate = (id, fee, overrides = {}) => ({ ...pool(id, fee), timeframe: '
   active_tvl: 1000, fee_pct: 2, token_age_hours: 12, ...overrides });
 const choose = (candidates, extra = {}) => run(candidates, {settings: {screening}, ...extra});
 
+test('custom R and B share a boundary; priority is half open and cannot override rejection', () => {
+  const settings={screening:{...screening,matureTokenRiskMinAgeHours:72,highBaseFeeMinPct:3,
+    poolVolumeActiveTvlBoundaryPct:40,feeActiveTvlPriorityMinPct:0.8,feeActiveTvlPriorityMaxPct:1.5}};
+  const first=candidate(a,0.8,{volume_window:400,fee_pct:3,token_age_hours:71});
+  const other=candidate(b,1.5);
+  assert.equal(run([other,first],{settings}).selected_pool,a);
+  assert.equal(run([other,{...first,token_age_hours:72}],{settings}).rejected[0].reason,'mature_token_risk');
+  assert.equal(run([other,{...first,volume_window:399.9}],{settings}).rejected[0].reason,'high_base_fee');
+});
+
 test('1% is preferred, 2% falls back, and fee ties keep the existing deterministic ordering', () => {
   for (const [x,y,winner] of [[1,2,a],[1.99999,8,a],[0.99999,8,b],[1,1.5,b],[0.4,8,b],[8.01,0.4,b]]) {
     const inputs = [candidate(a,x),candidate(b,y)];

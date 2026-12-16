@@ -1,12 +1,20 @@
 // Ratios are percentage points. These rules were calibrated on 30-minute
 // Meteora pool observations, not GMGN's token-wide rank volume.
 export function poolGuardsEnabled(s) {
-  return s?.matureTokenRiskGuardEnabled === true || s?.highBaseFeeGuardEnabled === true;
+  return s?.matureTokenRiskGuardEnabled === true || s?.highBaseFeeGuardEnabled === true ||
+    s?.entryPolicyInvalid === true || s?.volumeRatioLiveEnabled === true;
 }
+
+export const ENTRY_DEFAULTS = Object.freeze({
+  matureTokenRiskMinAgeHours: 168, highBaseFeeMinPct: 5, poolVolumeActiveTvlBoundaryPct: 50,
+  feeActiveTvlPriorityMinPct: 1, feeActiveTvlPriorityMaxPct: 2,
+});
 
 export function feePriority(fee, s) {
   fee = metric(fee);
-  return s?.feeActiveTvlPriorityEnabled === true && fee >= 1 && fee < 2 ? 1 : 0;
+  return s?.feeActiveTvlPriorityEnabled === true && fee != null &&
+    fee >= (s.feeActiveTvlPriorityMinPct ?? ENTRY_DEFAULTS.feeActiveTvlPriorityMinPct) &&
+    fee < (s.feeActiveTvlPriorityMaxPct ?? ENTRY_DEFAULTS.feeActiveTvlPriorityMaxPct) ? 1 : 0;
 }
 
 function metric(value) {
@@ -34,22 +42,26 @@ export function volumeActiveTvlPct(candidate) {
 }
 
 export function poolEntryBlock(candidate, s) {
-  if (!poolGuardsEnabled(s)) return null;
+  if (s?.entryPolicyInvalid) return { block_code: 'invalid_entry_policy', reason: 'Invalid entry policy configuration' };
+  if (!s?.matureTokenRiskGuardEnabled && !s?.highBaseFeeGuardEnabled) return null;
+  const boundary = s.poolVolumeActiveTvlBoundaryPct ?? ENTRY_DEFAULTS.poolVolumeActiveTvlBoundaryPct;
+  const minAge = s.matureTokenRiskMinAgeHours ?? ENTRY_DEFAULTS.matureTokenRiskMinAgeHours;
+  const minFee = s.highBaseFeeMinPct ?? ENTRY_DEFAULTS.highBaseFeeMinPct;
   const missing = field => ({block_code: 'pool_entry_evidence_unavailable', reason: `Entry check: ${field} unavailable`});
   if (candidate.timeframe !== '30m') return missing('30m pool data');
   const ratio = volumeActiveTvlPct(candidate);
   if (ratio == null) return missing('pool volume / active TVL');
-  if (ratio >= 50 && s.matureTokenRiskGuardEnabled) {
+  if (ratio >= boundary && s.matureTokenRiskGuardEnabled) {
     const age = metric(candidate.token_age_hours);
     if (age == null) return {block_code: 'pool_entry_age_unavailable', reason: 'Filter R: token age unavailable'};
-    if (age >= 168) return {block_code: 'mature_token_risk',
-      reason: `Filter R: age ${age.toFixed(2)}h >= 168h, pool volume/active TVL ${ratio}% >= 50%`};
+    if (age >= minAge) return {block_code: 'mature_token_risk',
+      reason: `Filter R: age ${age.toFixed(2)}h >= ${minAge}h, pool volume/active TVL ${ratio}% >= ${boundary}%`};
   }
-  if (ratio < 50 && s.highBaseFeeGuardEnabled) {
+  if (ratio < boundary && s.highBaseFeeGuardEnabled) {
     const fee = metric(candidate.fee_pct ?? candidate.base_fee);
     if (fee == null) return missing('base fee for Filter B');
-    if (fee >= 5) return {block_code: 'high_base_fee',
-      reason: `Filter B: base fee ${fee}% >= 5%, pool volume/active TVL ${ratio}% < 50%`};
+    if (fee >= minFee) return {block_code: 'high_base_fee',
+      reason: `Filter B: base fee ${fee}% >= ${minFee}%, pool volume/active TVL ${ratio}% < ${boundary}%`};
   }
   return null;
 }

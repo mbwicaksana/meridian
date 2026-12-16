@@ -561,13 +561,18 @@ export async function fetchFreshGmgnTokenAgeEvidence(expectedBaseMint, options =
   const payload = await gmgnFetch("/v1/token/info", { ...options,
     minRequestedAt: options.minRequestedAt ?? (options.transport?.now || Date.now)(),
     params: { chain: "sol", address: expectedBaseMint } });
-  const { requestedAt, receivedAt } = getGmgnObservation(payload);
+  const { requestedAt, receivedAt, cooldown_epoch:cooldownEpoch } = getGmgnObservation(payload);
   const info = (payload && typeof payload === "object" && payload.data?.data) || payload?.data || payload;
   const responseMint = typeof info?.address === "string" ? info.address.trim() : null;
+  const price = requiredNum(info?.price?.price ?? info?.price);
+  const supply = requiredNum(info?.circulating_supply);
   return Object.freeze({
     requestedAt,
     receivedAt,
     responseMint,
+    cooldownEpoch,
+    volume5m: requiredNum(info?.price?.volume_5m),
+    marketCap: price > 0 && supply > 0 ? price * supply : null,
     identityMismatch: responseMint != null && responseMint !== expectedBaseMint,
     evidence: normalizeGmgnTokenAgeEvidence(info, { expectedBaseMint, requestedAt, receivedAt }),
   });
@@ -961,6 +966,7 @@ async function fetchPoolDetailDirect(poolAddress, context = {}) {
   if (!data) return null;
   const pool = (data?.data || [])[0] ?? null;
   if (pool && pool.pool_address !== poolAddress) return null;
+  if (pool && (config.screening.volumeRatioShadowEnabled || config.screening.volumeRatioLiveEnabled)) pool.volumeObservedAt = new Date().toISOString();
 
   // Fallback: if volatility=0 at 30m (no trades in window), escalate to 1h
   if (pool && (pool.volatility == null || Number(pool.volatility) === 0)) {
@@ -1358,7 +1364,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
           addFiltered(filtered, 2, token.symbol || mint, infoCheck.reasons.join(", "), mint);
           continue;
         }
-        s2.push({ token, info, infoCheck });
+        s2.push({ token, info, infoCheck, infoAt:cached.receivedAt });
         continue;
       }
 
@@ -1376,12 +1382,13 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
         const oldestKey = _tokenInfoCache.keys().next().value;
         if (oldestKey) _tokenInfoCache.delete(oldestKey);
       }
-      _tokenInfoCache.set(mint, { at: Date.now(), scope: cacheScope, epoch, requestedAt: Date.parse(getGmgnObservation(infoPayload)?.requestedAt), info, infoCheck });
+      const infoAt = getGmgnObservation(infoPayload)?.receivedAt;
+      _tokenInfoCache.set(mint, { at: Date.now(), scope: cacheScope, epoch, requestedAt: Date.parse(getGmgnObservation(infoPayload)?.requestedAt), receivedAt:infoAt, info, infoCheck });
       if (!infoCheck.passed) {
         addFiltered(filtered, 2, token.symbol || mint, infoCheck.reasons.join(", "), mint);
         continue;
       }
-      s2.push({ token, info, infoCheck });
+      s2.push({ token, info, infoCheck, infoAt });
     } catch (error) {
       if (isGmgnDeferred(error)) throw error;
       const name = safeFilteredName(token.symbol || mint, mint);
@@ -1402,7 +1409,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
   coverage.pending = s2.map(entry => entry.token);
   publish();
   const minTvl = num(g.minTvl ?? config.screening.minTvl ?? 0);
-  for (const { token, info, infoCheck } of s2) {
+  for (const { token, info, infoCheck, infoAt } of s2) {
     coverage.pending = s2.slice(s2.findIndex(entry => entry.token === token)).map(entry => entry.token);
     coverage.partial = { s3: s3.length };
     publish();
@@ -1430,7 +1437,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
         addFiltered(filtered, 3, token.symbol || mint, `no SOL DLMM pool with TVL >= min ${fmtUsd(minTvl)}`, mint);
         continue;
       }
-      s3.push({ token, info, infoCheck, holdersCheck, topPools });
+      s3.push({ token, info, infoCheck, infoAt, holdersCheck, topPools });
     } catch (error) {
       if (isGmgnDeferred(error)) throw error;
       const name = safeFilteredName(token.symbol || mint, mint);
@@ -1482,7 +1489,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
   coverage.stage = 5;
   coverage.pending = s4.map(entry => entry.token);
   publish();
-  for (const { token, info, infoCheck, holdersCheck, topPools, selectedPool, indicatorSignal, indicatorStatus } of s4) {
+  for (const { token, info, infoCheck, infoAt, holdersCheck, topPools, selectedPool, indicatorSignal, indicatorStatus } of s4) {
     if (pools.length >= limit) break;
     coverage.pending = s4.slice(s4.findIndex(entry => entry.token === token)).map(entry => entry.token);
     coverage.partial = { s5: pools.length };
@@ -1496,6 +1503,15 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
       }
       const security = {};
       const candidate = condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAnalysis: infoCheck, holdersAnalysis: holdersCheck, indicatorSignal, indicatorStatus });
+      if (config.screening.volumeRatioShadowEnabled || config.screening.volumeRatioLiveEnabled) {
+        // Never relabel rank volume from another interval. Token info already carries an explicit 5m field.
+        const rank5m = rankParams.interval === '5m';
+        candidate.token_volume_5m_usd = rank5m ? requiredNum(token.volume)
+          : info?.address === mint ? requiredNum(info?.price?.volume_5m) : null;
+        candidate.token_volume_5m_source = rank5m ? 'gmgn_rank' : 'gmgn_info';
+        candidate.token_volume_rank_at = rank5m ? getGmgnObservation(ranked)?.receivedAt ?? null : infoAt;
+        candidate.pool_volume_observed_at = poolDetail?.token_x?.address === mint ? poolDetail.volumeObservedAt : null;
+      }
       if (!candidate.pool || !candidate.base?.mint) {
         addFiltered(filtered, 5, token.symbol || mint, "incomplete pool mapping", mint);
         continue;

@@ -6,7 +6,8 @@ import { isDevBlocked, getBlockedDevs } from "../dev-blocklist.js";
 import { log } from "../logger.js";
 import { load as loadPoolMemory } from "../pool-memory.js";
 import { confirmIndicatorPreset } from "./chart-indicators.js";
-import { assertGmgnAvailable, discoverGmgnPools } from "./gmgn.js";
+import { assertGmgnAvailable, discoverGmgnPools, gmgnFetch } from "./gmgn.js";
+import { checkVolumeEntry } from '../volume-shadow.js';
 
 const DATAPI_JUP = "https://datapi.jup.ag/v1";
 
@@ -837,7 +838,7 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
   const minFeeActiveTvlRatio = Number(config.screening.minFeeActiveTvlRatio ?? 0);
   const maxFeeActiveTvlRatio = config.screening.maxFeeActiveTvlRatio == null ? null : Number(config.screening.maxFeeActiveTvlRatio);
 
-  const eligible = pools
+  const ordered = pools
     .filter((p) => {
       const block = poolEntryBlock(p, config.screening);
       if (block) {
@@ -908,8 +909,34 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       }
       return true;
     })
-    .sort(compareCandidates)
-    .slice(0, limit);
+    .sort(compareCandidates);
+
+  const eligible = [];
+  for (const p of ordered) {
+    if (eligible.length >= limit) break;
+    if (config.screening.volumeRatioLiveEnabled) {
+      if (source !== 'gmgn' || !p.gmgn || !p.base?.mint) {
+        pushFilteredReason(filteredOut, p, 'Volume policy requires GMGN evidence; defer', 6);
+        continue;
+      }
+      const check = await read(['volume_policy', p.pool, p.base.mint], async signal => {
+        try {
+          return await checkVolumeEntry({ candidate:p, policy:config.screening.volumeRatioPolicy, request:gmgnFetch,
+            context:{ consumer:'volume_live', signal, expectedEpoch:discovery.cooldown_epoch }, now:Date.now });
+        } catch (error) {
+          if (signal.aborted || error?.gmgnRateLimited || error?.code?.startsWith('deferred_') || error?.code === 'gmgn_auth_blocked') throw error;
+          return {block:{block_code:'volume_ratio_unavailable',reason:'Volume evidence unavailable; defer'}};
+        }
+      });
+      if (check.block) {
+        log('screening', `[${check.block.block_code}] ${p.pool}: ${check.block.reason}`);
+        pushFilteredReason(filteredOut, p, check.block.reason, 6);
+        continue;
+      }
+      p.volume_observation = check.observed;
+    }
+    eligible.push(p);
+  }
 
   if (config.screening.avoidPvpSymbols && eligible.length > 0) {
     const enriched = await read(["pvp", eligible.map(pool => pool.pool)], async signal => {

@@ -16,6 +16,7 @@ import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
 import * as indicatorEvidence from "../indicator-evidence.js";
 import * as fallbackIndicators from "../fallback-indicators.js";
+import * as volumes from '../volume-shadow.js';
 
 const indexSource = fs.readFileSync(new URL("../index.js", import.meta.url), "utf8");
 const dlmmSource = fs.readFileSync(new URL("../tools/dlmm.js", import.meta.url), "utf8");
@@ -44,14 +45,14 @@ test("pure formatter validates WIB timing/source, redacts payload, makes no heal
   }
 });
 
-function ageFixture(fetchImpl, source = "gmgn", detail = null) {
+function ageFixture(fetchImpl, source = "gmgn", detail = null, gmgnFetch = () => assert.fail('unexpected kline')) {
   const start = dlmmSource.indexOf("async function resolveFreshTokenAgeEvidence");
   const end = dlmmSource.indexOf("export function classifyPreSignPolicyTransition", start);
   let options;
   const config = { screening: { source, timeframe: "5m" } };
   const resolve = vm.runInNewContext(dlmmSource.slice(start, end).replace("export ", "") + "\nresolveFreshTokenAgeEvidence", {
-    config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy,
-    normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence,
+    config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy, ...volumes,
+    normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence, gmgnFetch,
     fetchFreshGmgnTokenAgeEvidence: async (baseMint, value) => { options = value; return fetchImpl(baseMint, value); },
     getPoolDetail: async ({timeframe}) => {
       if (detail) assert.equal(timeframe, '30m');
@@ -64,6 +65,29 @@ function ageFixture(fetchImpl, source = "gmgn", detail = null) {
   return { run: () => resolve({ poolAddress: "pool", baseMint: mint, meteoraEvidence: evidence, meteoraTokenMint: mint }), options: () => options,
     resolve, config };
 }
+
+test('live pre-sign uses fresh GMGN info and exact 30m volume, defers missing or stale data', async () => {
+  const detail={pool_address:'pool',token_x:{address:mint,created_at:Date.now()-20*3600000},volume:300,fee_active_tvl_ratio:1};
+  let volume5m=200, delay=0, requests=0;
+  const f=ageFixture(async()=>({responseMint:mint,receivedAt:new Date(Date.now()-delay).toISOString(),marketCap:10000,volume5m,
+    evidence:normalizeMeteoraTokenAgeEvidence(detail,{expectedBaseMint:mint,requestedAt:new Date().toISOString(),receivedAt:new Date().toISOString()})}),
+    'gmgn',detail,async(path,{params})=>{
+      assert.equal(path,'/v1/market/token_kline');assert.equal(params.address,mint);requests++;
+      return {data:{list:Array.from({length:30},(_,i)=>({time:params.from+i*60000,volume:100,amount:100,low:1,high:1}))}};
+    });
+  Object.assign(f.config.screening,{volumeRatioLiveEnabled:true,volumeRatioPolicy:volumes.volumePolicy({
+    tokenVolumeMcap5m:{mode:'live',minPct:2},poolTokenVolumeShare30m:{mode:'live',minPct:10}})});
+  const volumeCache = new Map();
+  const run=()=>f.resolve({poolAddress:'pool',baseMint:mint,volumeCache});
+  assert.equal((await run()).status,'accepted');
+  detail.volume=290;
+  assert.equal((await run()).block_code,'volume_ratio_rejected');
+  assert.equal(requests,volumeCache.size);
+  volume5m=null;
+  assert.equal((await run()).block_code,'volume_ratio_unavailable');
+  volume5m=500;delay=61000;
+  assert.equal((await run()).block_code,'volume_ratio_unavailable');
+});
 
 test('pre-sign policy refresh uses the same pool and 30m metrics; rechecks on a new observation', async () => {
   const detail = {pool_address: 'pool', token_x: {address:mint, created_at:Date.now()-200*3600000},
@@ -341,6 +365,7 @@ async function realWorkflow(t, count, delay = 2500) {
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
     "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    "../volume-shadow.js": volumes,
     "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
     "../fallback-indicators.js": fallbackIndicators,
     "../config.js": { config: data.config }, "../logger.js": { log() {} },
@@ -375,13 +400,28 @@ async function realWorkflow(t, count, delay = 2500) {
   return { context, gates, rootDir, elapsed: () => elapsed, api: modules.get("./screening.js").namespace, gmgn: modules.get("./gmgn.js").namespace, Clock, now, advance, calls, config: data.config, records };
 }
 
+test('non-5m GMGN rank never becomes 5m evidence or changes the rank interval', async t => {
+  const h=await realWorkflow(t,2,0);
+  h.config.screening.volumeRatioShadowEnabled=true;
+  h.config.gmgn.interval='1h';
+  for (const r of h.records.values()) r.info.price={price:0.5,volume_5m:'1234'};
+  const result=await h.gmgn.discoverGmgnPools({limit:2});
+  assert.equal(result.pools.length,2);
+  assert.equal(result.pools[0].token_volume_5m_usd,1234);
+  assert.equal(result.pools[0].token_volume_5m_source,'gmgn_info');
+  assert.notEqual(result.pools[0].volume,1234);
+  assert.equal(h.config.gmgn.interval,'1h');
+  assert.equal(h.calls.some(c=>c.path.endsWith('token_kline')),false);
+});
+
 test('same-mint discovery selects preferred and eligible pools before the shortlist limit', async t => {
   const h = await realWorkflow(t, 4, 0);
   Object.assign(h.config.screening, {matureTokenRiskGuardEnabled: true, highBaseFeeGuardEnabled: true,
-    feeActiveTvlPriorityEnabled: true, minFeeActiveTvlRatio: 0.4, maxFeeActiveTvlRatio: 8});
+    feeActiveTvlPriorityEnabled: true, minFeeActiveTvlRatio: 0.4, maxFeeActiveTvlRatio: 8, volumeRatioShadowEnabled: true});
   h.config.gmgn.indicatorFilter = false;
   const [young, old, expensive, rejected] = [...h.records.values()];
   for (const record of h.records.values()) {
+    for (const detail of record.details) detail.token_x.address = record.token.address;
     Object.assign(record.details[0], {fee_active_tvl_ratio: 7, active_tvl: 20000, volume: 9000});
     Object.assign(record.details[1], {fee_active_tvl_ratio: 1.99999, active_tvl: 20000, volume: 10000});
   }
@@ -395,6 +435,9 @@ test('same-mint discovery selects preferred and eligible pools before the shortl
   assert.equal(result.candidates.length, 3);
   assert.equal(result.candidates[0].pool, young.pools[1].address);
   assert.equal(result.candidates[0].fee_active_tvl_ratio, 1.99999);
+  assert.equal(result.candidates[0].token_volume_5m_usd, young.token.volume);
+  assert.ok(Number.isFinite(Date.parse(result.candidates[0].pool_volume_observed_at)));
+  assert.ok(Number.isFinite(Date.parse(result.candidates[0].token_volume_rank_at)));
   for (const record of [old, expensive]) assert.ok(result.candidates.some(c => c.pool === record.pools[0].address));
   assert.ok(result.all_filtered.some(r => r.stage === 6 && /Filter B/.test(r.reason)));
 });

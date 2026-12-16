@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as entryPolicy from "../pool-entry-policy.js";
 import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
+import * as volumes from '../volume-shadow.js';
 
 const source = fs.readFileSync(new URL("../tools/screening.js", import.meta.url), "utf8");
 const banned = () => Object.assign(new Error("private provider response"), {
@@ -25,6 +26,7 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
   const mocks = {
     "../config.js": { config },
     "../pool-entry-policy.js": entryPolicy,
+    "../volume-shadow.js": volumes,
     "../entry-tightening.js": entryChecks,
     "../organic-score.js": organicScore,
     "../token-blacklist.js": { isBlacklisted: mint => mint === "blacklisted" },
@@ -33,6 +35,7 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
     "../pool-memory.js": { load: () => ({}) },
     "./chart-indicators.js": { confirmIndicatorPreset: async () => ({ confirmed: true }) },
     "./gmgn.js": {
+      gmgnFetch: overrides.gmgnFetch || (() => assert.fail('Unexpected GMGN read')),
       assertGmgnAvailable: async () => { state.gate++; if (state.blocked) throw banned(); await overrides.gate?.(state.gate); return { cooldown_epoch: state.epoch }; },
       discoverGmgnPools: async options => { state.calls.push(options); const epoch = state.epoch; return { ...await discover(options, state, config), cooldown_epoch: epoch }; },
     },
@@ -90,6 +93,30 @@ test("cron/manual/opportunity/force-fresh honor ban even with a warm cache", asy
 
 const reviewCandidate = { pool: "review-pool", name: "SYN", base: { mint: "review-mint" }, tvl: 10000,
   volatility: 3, bin_step: 100, gmgn_score: 10, fee_active_tvl_ratio: 1 };
+
+test('only live 30m needs screening candles, and a failed priority candidate frees a shortlist slot',async()=>{
+  const at = new Date().toISOString();
+  const base = {...reviewCandidate,gmgn:true,mcap:100000,timeframe:'30m',pool_volume_observed_at:at,
+    token_volume_5m_usd:1000,token_volume_rank_at:at,volume_window:300};
+  const pools=[{...base,pool:'lowshare',volume_window:299,gmgn_score:5000},
+    {...base,pool:'eligible',base:{mint:'next'}},{...base,pool:'notneeded',gmgn_score:1}];
+  let requests=0;
+  const {api,config}=await fixture(async()=>({total:pools.length,pools}),{gmgnFetch:async(path,{params})=>{
+    requests++;assert.equal(path,'/v1/market/token_kline');assert.equal(params.resolution,'1m');
+    assert.equal(params.to-params.from,1800000);
+    return {data:{list:Array.from({length:30},(_,i)=>({time:params.from+i*60000,volume:100,amount:100,low:1,high:1}))}};
+  }});
+  const policy=mode=>volumes.volumePolicy({tokenVolumeMcap5m:{mode:'shadow',minPct:20},poolTokenVolumeShare30m:{mode,minPct:10}});
+  Object.assign(config.screening,{volumeRatioShadowEnabled:true,volumeRatioPolicy:policy('shadow')});
+  const initial=await api.getTopCandidates({limit:1});
+  assert.equal(initial.candidates[0].pool,'lowshare');assert.equal(requests,0);
+  Object.assign(config.screening,{volumeRatioLiveEnabled:true,volumeRatioPolicy:policy('live')});
+  assert.throws(()=>api.assertCandidateGenerationCurrent(initial,{cooldown_epoch:0}),{code:'deferred_superseded'});
+  const check=await api.getTopCandidates({limit:1});
+  assert.equal(check.candidates[0].pool,'eligible');assert.equal(requests,2);
+  assert.equal(check.candidates[0].volume_observation.token_volume_mcap_5m_would_reject,true);
+  assert.equal(check.candidates[0].volume_observation.pool_token_volume_share_30m_would_reject,false);
+});
 
 test("R/B exclusions precede shortlist truncation; a priority pool beats a higher GMGN score", async () => {
   const sample = { ...reviewCandidate, timeframe: '30m', volume_window: 1000, active_tvl: 2000, token_age_hours: 24, fee_pct: 1 };

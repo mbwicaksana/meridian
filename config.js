@@ -1,5 +1,7 @@
 import fs from "fs";
 import { recoveryGuardConfig } from "./recovery-guard.js";
+import { ENTRY_DEFAULTS } from './pool-entry-policy.js';
+import { volumePolicy } from './volume-shadow.js';
 import { normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -30,7 +32,7 @@ function readJsonIfExists(filePath) {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
   } catch (err) {
     console.error(`[config] WARNING: Failed to parse ${filePath} (corrupted?): ${err.message}. Using empty config.`);
-    return {};
+    return filePath === USER_CONFIG_PATH ? { entryPolicyInvalid:true } : {};
   }
 }
 
@@ -214,6 +216,40 @@ function gmgnArray(key, legacyKey, fallback) {
   return fallback;
 }
 
+// Reject invalid policy edits for new entries without stopping position management.
+export function entryPolicyConfig(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.entryPolicyInvalid) throw Error('Invalid entry settings');
+  const values = {};
+  for (const key of ['matureTokenRiskGuardEnabled','highBaseFeeGuardEnabled','feeActiveTvlPriorityEnabled']) {
+    if (raw[key] !== undefined && typeof raw[key] !== 'boolean') throw Error(`Invalid ${key}`);
+    values[key] = raw[key] === true;
+  }
+  for (const [key, fallback] of Object.entries(ENTRY_DEFAULTS)) {
+    const n = raw[key] === undefined ? fallback : raw[key];
+    if (!Number.isFinite(n) || n < 0 || (key === 'matureTokenRiskMinAgeHours' && n === 0)) throw Error(`Invalid ${key}`);
+    values[key] = n;
+  }
+  if (values.feeActiveTvlPriorityMinPct >= values.feeActiveTvlPriorityMaxPct) throw Error('Invalid fee priority band');
+  const first = raw.firstExposureSizing === undefined
+    ? { enabled:true, tokenAgeHoursBelow:24, sizeMultiplier:0.5 } : raw.firstExposureSizing;
+  if (typeof first?.enabled !== 'boolean' || !Number.isFinite(first.tokenAgeHoursBelow) || first.tokenAgeHoursBelow <= 0 ||
+      !Number.isFinite(first.sizeMultiplier) || first.sizeMultiplier <= 0 || first.sizeMultiplier > 1 ||
+      Math.round(first.sizeMultiplier * 100) / 100 !== first.sizeMultiplier ||
+      Object.keys(first).some(k => !['enabled','tokenAgeHoursBelow','sizeMultiplier'].includes(k))) throw Error('Invalid firstExposureSizing');
+  const policy = volumePolicy(raw.volumeRatioPolicy, raw.volumeRatioShadowEnabled === true);
+  const modes = Object.values(policy).map(rule => rule.mode);
+  return { ...values, firstExposureSizing: { ...first }, volumeRatioPolicy:policy,
+    volumeRatioShadowEnabled:modes.includes('shadow'), volumeRatioLiveEnabled:modes.includes('live'), entryPolicyInvalid:false };
+}
+
+function readEntryPolicy(raw) {
+  try { return entryPolicyConfig(raw); }
+  catch (error) {
+    log_config_error(`${error.message}; entry disabled`);
+    return { ...entryPolicyConfig({}), entryPolicyInvalid:true };
+  }
+}
+
 export const config = {
   youngTokenRiskSizing: u.youngTokenRiskSizing,
   gradualBidAskFlip: u.gradualBidAskFlip,
@@ -236,9 +272,7 @@ export const config = {
     excludeHighSupplyConcentration: u.excludeHighSupplyConcentration ?? true,
     minPoolVolume: u.minPoolVolume ?? 0,
     stopLossCooldownMinutes: u.stopLossCooldownMinutes ?? 0,
-    matureTokenRiskGuardEnabled: u.matureTokenRiskGuardEnabled === true,
-    highBaseFeeGuardEnabled: u.highBaseFeeGuardEnabled === true,
-    feeActiveTvlPriorityEnabled: u.feeActiveTvlPriorityEnabled === true,
+    ...readEntryPolicy(u),
     minFeeActiveTvlRatio: u.minFeeActiveTvlRatio ?? 0.10,
     maxFeeActiveTvlRatio: u.maxFeeActiveTvlRatio ?? null,  // ceiling to reject over-pumped pools (null = disabled)
     minTvl:            u.minTvl            ?? 10_000,
@@ -550,6 +584,7 @@ export function reloadManagementConfig() {
   try {
     const fresh = readJsonIfExists(USER_CONFIG_PATH);
     const r = config.risk;
+    Object.assign(config.screening, readEntryPolicy(fresh));
     r.activePositionTierSizingEnabled = fresh.activePositionTierSizingEnabled ?? false;
     r.maxPositions = fresh.maxPositions ?? 4;
     const m = config.management;
@@ -646,9 +681,7 @@ export function reloadScreeningThresholds() {
     if (fresh.minFeeActiveTvlRatio != null) s.minFeeActiveTvlRatio = fresh.minFeeActiveTvlRatio;
     if (Number.isFinite(fresh.minPoolVolume) && fresh.minPoolVolume >= 0) s.minPoolVolume = fresh.minPoolVolume;
     if (Number.isFinite(fresh.stopLossCooldownMinutes) && fresh.stopLossCooldownMinutes >= 0) s.stopLossCooldownMinutes = fresh.stopLossCooldownMinutes;
-    for (const key of ["matureTokenRiskGuardEnabled", "highBaseFeeGuardEnabled", "feeActiveTvlPriorityEnabled"]) {
-      if (typeof fresh[key] === "boolean") s[key] = fresh[key];
-    }
+    Object.assign(s, readEntryPolicy(fresh));
     if (fresh.maxFeeActiveTvlRatio !== undefined) s.maxFeeActiveTvlRatio = fresh.maxFeeActiveTvlRatio;
     if (fresh.minTokenFeesSol  != null) s.minTokenFeesSol  = fresh.minTokenFeesSol;
     if (fresh.maxTop10Pct      != null) s.maxTop10Pct      = fresh.maxTop10Pct;

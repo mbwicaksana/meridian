@@ -42,6 +42,7 @@ import {
 import { log } from "../logger.js";
 import {
   trackPosition,
+  saveVolumeShadow,
   repairTrackedDeployMetadata,
   projectReconciledTrackedPosition,
   markOutOfRange,
@@ -73,7 +74,8 @@ import { cloneFilterSnapshot, signalSnapshotFromFilter } from "../filter-snapsho
 import { buildPosition, computePositions } from "./pnl.js";
 import { getPoolDetail } from "./screening.js";
 import { feeWithinBounds, poolEntryBlock, poolEntryMetrics, poolGuardsEnabled } from "../pool-entry-policy.js";
-import { fetchFreshGmgnTokenAgeEvidence } from "./gmgn.js";
+import { fetchFreshGmgnTokenAgeEvidence, gmgnFetch } from "./gmgn.js";
+import { checkVolumeEntry, collectVolumeShadow, VOLUME_METRICS } from "../volume-shadow.js";
 import { formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred } from "../gmgn-screening-status.js";
 import { amountToLamports, inspectOperatorAmountCapability } from "./deploy-context.js";
 import {
@@ -2472,7 +2474,7 @@ export function tokenAgeEvidenceFromPoolDetail(poolDetail, expectedBaseMint, obs
 }
 
 async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvidence = null, meteoraTokenMint = null,
-  poolEntry = null, checkEntry = true }) {
+  poolEntry = null, checkEntry = true, volumeCache }) {
   let freshMeteoraEvidence = meteoraEvidence;
   let freshMeteoraMint = meteoraTokenMint;
   const guards = checkEntry && poolGuardsEnabled(config.screening);
@@ -2483,7 +2485,8 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
     const receivedAt = new Date().toISOString();
     freshMeteoraMint = typeof detail?.token_x?.address === "string" ? detail.token_x.address.trim() : null;
     freshMeteoraEvidence = normalizeMeteoraTokenAgeEvidence(detail, { expectedBaseMint: baseMint, requestedAt, receivedAt });
-    if (guards) poolEntry = { pool: detail?.pool_address ?? detail?.address ?? detail?.pool, mint: freshMeteoraMint, ...poolEntryMetrics(detail) };
+    if (guards) poolEntry = { pool: detail?.pool_address ?? detail?.address ?? detail?.pool, mint: freshMeteoraMint,
+      observedAt:receivedAt, ...poolEntryMetrics(detail) };
   }
   const gmgn = await fetchFreshGmgnTokenAgeEvidence(baseMint, {
     consumer: "deploy_age", deadlineAt: Date.now() + 5_000, minRequestedAt: Date.now(),
@@ -2509,7 +2512,28 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
     return { status: "blocked", block_code: "pool_entry_preflight_invalid", reason: "Fresh pool identity or fee/active-TVL bounds failed." };
   }
   const block = poolEntryBlock({ ...poolEntry, token_age_hours: resolved.evidence.token_age_hours }, config.screening);
-  return block ? { status: "blocked", ...block } : resolved;
+  if (block) return { status: 'blocked', ...block };
+  if (!config.screening.volumeRatioLiveEnabled) return resolved;
+  const unavailable = {status:'blocked', block_code:'volume_ratio_unavailable', reason:'Fresh volume evidence unavailable; defer'};
+  if (config.screening.source !== 'gmgn' || gmgn?.responseMint !== baseMint || poolEntry.timeframe !== '30m') return unavailable;
+  const timestamps = [Date.parse(poolEntry.observedAt), Date.parse(gmgn.receivedAt)];
+  const oldest = Math.min(...timestamps);
+  if (!(Math.max(...timestamps) <= Date.now() && Date.now() - oldest <= 60_000)) return unavailable;
+  try {
+    const checked = await checkVolumeEntry({
+      candidate:{base:{mint:baseMint}, timeframe:'30m', volume_window:poolEntry.volume_window,
+        pool_volume_observed_at:poolEntry.observedAt, mcap:gmgn.marketCap, token_volume_5m_usd:gmgn.volume5m,
+        token_volume_rank_at:gmgn.receivedAt, token_volume_5m_source:'gmgn_info'},
+      policy:config.screening.volumeRatioPolicy, request:gmgnFetch, cache:volumeCache,
+      context:{consumer:'volume_live',expectedEpoch:gmgn.cooldownEpoch},
+    });
+    if (checked.block) return {status:'blocked', ...checked.block};
+    if (Date.now() - oldest > 60_000) return unavailable;
+    return {...resolved, liveVolume:checked.observed, volumeCheckedAt:oldest};
+  } catch (error) {
+    if (isGmgnDeferred(error)) throw error;
+    return unavailable;
+  }
 }
 
 export function classifyPreSignPolicyTransition(previousPolicy, nextPolicy, { amountBearing = true, liquiditySubmissionStarted = false } = {}) {
@@ -2752,7 +2776,11 @@ async function deployPositionUnlocked({
     }));
     return { success: false, blocked: true, block_code: sizing.block_code, sizing };
   }
+  const entryRevision = JSON.stringify(config.screening);
+  const firstExposureSizing = config.screening.firstExposureSizing;
+  const volumeCache = new Map();
   const ageResolution = await resolveFreshTokenAgeEvidence({
+    volumeCache,
     poolAddress: pool_address,
     baseMint,
     poolEntry: context.poolEntryPreflight,
@@ -2770,7 +2798,9 @@ async function deployPositionUnlocked({
     .update(`${walletAddress}:${baseMint}:${pool_address}:${authorizedAt}`)
     .digest("hex");
   const entrySnapshot = cloneFilterSnapshot(peekStagedFilterSnapshot(pool_address));
-  const riskOptions = { youngRiskConfig: config.youngTokenRiskSizing, youngRiskObserved: entrySnapshot?.pool === pool_address && entrySnapshot?.base_mint === baseMint ? entrySnapshot.observed : {} };
+  let liveCheck = ageResolution;
+  const riskOptions = { firstExposureSizing,
+    youngRiskConfig: config.youngTokenRiskSizing, youngRiskObserved: entrySnapshot?.pool === pool_address && entrySnapshot?.base_mint === baseMint ? entrySnapshot.observed : {} };
   let policy = recomputeFinalBaseMintAgePolicy(sizing, {
     ...riskOptions,
     activeWallet: walletAddress,
@@ -3063,7 +3093,16 @@ async function deployPositionUnlocked({
   const finalizedSignatures = [];
   const projectConfirmedPosition = (finalizedPosition) => {
     _positionsCacheAt = 0;
-    const filterSnapshot = cloneFilterSnapshot(consumeStagedFilterSnapshot(pool_address));
+    consumeStagedFilterSnapshot(pool_address);
+    const filterSnapshot = entrySnapshot?.pool === pool_address && entrySnapshot.base_mint === baseMint ? entrySnapshot : null;
+    if (filterSnapshot && liveCheck.liveVolume) {
+      filterSnapshot.observed.live_volume_checked_at = new Date(liveCheck.volumeCheckedAt).toISOString();
+      for (const [name,key] of Object.entries(VOLUME_METRICS)) {
+        if (filterSnapshot.thresholds.screening.volumeRatioPolicy?.[name]?.mode === 'live') {
+          filterSnapshot.observed[`live_${key}`] = liveCheck.liveVolume[key];
+        }
+      }
+    }
     const signalSnapshot = signalSnapshotFromFilter(filterSnapshot);
     const tracked = trackPosition({
       position: positionAddress,
@@ -3107,10 +3146,22 @@ async function deployPositionUnlocked({
       _wideRangeFinalize: isWideRange,
     });
     if (!tracked) throw Object.assign(new Error("Finalized deploy could not be projected into local position state."), { block_code: "finalized_deploy_projection_failed" });
+    if (filterSnapshot?.thresholds?.screening?.volumeRatioShadowEnabled && filterSnapshot.observed?.volume_shadow_status) {
+      void collectVolumeShadow({ snapshot: filterSnapshot, position: positionAddress, pool: pool_address,
+        mint: baseMint, attemptId, request: gmgnFetch, save: saveVolumeShadow, log })
+        .catch(() => log('volume_shadow', `Observation unavailable for ${positionAddress}`));
+    }
   };
   let liquiditySubmissionStarted = false;
+  const assertEntryPolicyCurrent = () => {
+    if (isWideRange && liquiditySubmissionStarted) return;
+    if (config.screening.entryPolicyInvalid || JSON.stringify(config.screening) !== entryRevision) {
+      throw Object.assign(new Error('Entry policy changed before signing; defer'), {block_code:'entry_policy_changed'});
+    }
+  };
   const refreshPolicyBeforeSigning = async ({ amountBearing }) => {
     reloadManagementConfig();
+    assertEntryPolicyCurrent();
     const currentSizingConfig = sizingConfigFrom(config);
     if (currentSizingConfig.activePositionTierSizingEnabled !== sizingConfig.activePositionTierSizingEnabled ||
         currentSizingConfig.maxPositions !== sizingConfig.maxPositions) {
@@ -3120,13 +3171,14 @@ async function deployPositionUnlocked({
     }
     // Recheck replacements and the first funding of a wide position. Do not
     // strand the remaining chunks once a prior liquidity leg has landed.
-    const refreshedAge = await resolveFreshTokenAgeEvidence({ poolAddress: pool_address, baseMint,
+    const refreshedAge = await resolveFreshTokenAgeEvidence({ poolAddress: pool_address, baseMint, volumeCache,
       checkEntry: !isWideRange || !liquiditySubmissionStarted });
     if (refreshedAge.status === "blocked") {
       const error = new Error(refreshedAge.reason || `Token age evidence blocked before signing: ${refreshedAge.block_code}.`);
       error.block_code = refreshedAge.block_code;
       throw error;
     }
+    if (refreshedAge.liveVolume) liveCheck = refreshedAge;
     const evidence = refreshedAge.evidence;
     const observedAt = new Date().toISOString();
     if (Math.abs(Date.parse(evidence.token_created_at) - Date.parse(policy.token_created_at)) > 1_000) {
@@ -3149,6 +3201,9 @@ async function deployPositionUnlocked({
       minDeployTokenAgeHours: sizingConfig.minDeployTokenAgeHours,
       ageAwareSizingEnabled: sizingConfig.activePositionTierSizingEnabled,
     }, policy);
+    if (recomputed.policy.status !== 'blocked' && recomputed.policy.adjusted_amount_sol < Math.max(0.1, config.management.deployAmountSol)) {
+      throw Object.assign(new Error('Refreshed deploy amount below minimum.'), {block_code:'deploy_below_minimum'});
+    }
     const transition = classifyPreSignPolicyTransition(policy, recomputed.policy, { amountBearing, liquiditySubmissionStarted });
     if (transition.action === "block") {
       const error = new Error(`Final token-age policy blocked before signing: ${transition.block_code}.`);
@@ -3225,6 +3280,11 @@ async function deployPositionUnlocked({
       assertDeployOutsideBlackout();
       const block = await withDeployRpcTimeout(() => primary.getLatestBlockhash("confirmed"));
       reloadManagementConfig();
+      assertEntryPolicyCurrent();
+      if (config.screening.volumeRatioLiveEnabled && (!isWideRange || !liquiditySubmissionStarted) &&
+          !(liveCheck.liveVolume && liveCheck.volumeCheckedAt <= Date.now() && Date.now() - liveCheck.volumeCheckedAt <= 60_000)) {
+        throw Object.assign(new Error('Volume evidence expired before signing; defer'), {block_code:'volume_ratio_unavailable'});
+      }
       const finalSizingConfig = sizingConfigFrom(config);
       if (finalSizingConfig.activePositionTierSizingEnabled !== sizingConfig.activePositionTierSizingEnabled ||
           finalSizingConfig.maxPositions !== sizingConfig.maxPositions) {
