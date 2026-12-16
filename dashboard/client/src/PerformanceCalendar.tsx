@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api, asRecord, asRows, dateTime, humanizeCode, number, numeric, pct, text, usd, type RecordValue } from "./api";
 import { EmptyState, ErrorState, LoadingState, Panel } from "./components";
 import { DownloadPnlCard, cardNumber } from "./PnlCard";
+import { CalendarSwitch, MonthNavigation, type CalendarView } from "./CalendarControls";
 
 /**
  * v2.6.2: per-day realized P&L on the operator's local calendar.
@@ -38,10 +39,18 @@ function monthCells(month: string) {
     `${month}-${String(i + 1).padStart(2, "0")}`) };
 }
 const tone = (value: number | null) => value == null ? "flat" : value > 0 ? "gain" : value < 0 ? "loss" : "flat";
+const compactAmount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 0, signDisplay: "exceptZero" });
+function gridAmount(value: number) {
+  if (!Number.isFinite(value)) return "—";
+  const amount = Math.abs(value);
+  if (amount > 0 && amount < 1) return (value > 0 ? "+" : "−") + (amount < .1 ? "<.1" : amount.toFixed(1));
+  return compactAmount.format(value);
+}
 
 export function PerformanceCalendar() {
   const [month, setMonth] = useState(currentWibMonth);
   const [selected, setSelected] = useState<string | null>(null);
+  const [view, setView] = useState<CalendarView>("calendar");
   const path = `/api/performance/calendar?month=${encodeURIComponent(month)}`;
   const query = useQuery({ queryKey: [path], queryFn: () => api<RecordValue>(path), refetchInterval: 60_000 });
   const result = query.data ?? {};
@@ -52,29 +61,30 @@ export function PerformanceCalendar() {
   }, [result.days]);
   const { blanks, days } = useMemo(() => monthCells(month), [month]);
   const totals = asRecord(result.totals);
+  const selectedDay = selected ? byDate.get(selected) : undefined;
   const thisMonth = currentWibMonth();
   const move = (delta: number) => { setMonth((value) => shiftMonth(value, delta)); setSelected(null); };
+  const toggle = (date: string) => setSelected(active => active === date ? null : date);
 
-  return <Panel title="Daily realized P&L" kicker={`${monthLabel(month)} · ${text(result.timezone, "Asia/Jakarta (UTC+7)")}`}
-    action={<div className="button-row">
-      <button className="button secondary" onClick={() => move(-1)} aria-label="Previous month">‹ Prev</button>
-      <button className="button secondary" disabled={month >= thisMonth} onClick={() => move(1)} aria-label="Next month">Next ›</button>
-    </div>}>
+  return <Panel title="Daily realized P&L" kicker="USD · WIB (UTC+7)"
+    action={<CalendarSwitch view={view} onChange={setView} />}>
+    <MonthNavigation label={monthLabel(month)} move={move} canAdvance={month < thisMonth} />
     {query.isLoading ? <LoadingState label="Reading the daily ledger" />
       : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} />
         : <>
-          <div className="calendar-totals">
-            <span>Month net <strong className={`signed ${tone(numeric(totals.pnl_usd))}`}>{usd(totals.pnl_usd)}</strong></span>
-            <span>{number(totals.trades, 0)} closes</span>
-            <span>{number(totals.wins, 0)} up · {number(totals.losses, 0)} down</span>
-            <span>{number(totals.active_days, 0)} active days</span>
-          </div>
+          <dl className="pnl-month-summary">
+            <div><dt>Month net</dt><dd className={tone(numeric(totals.pnl_usd))}>{usd(totals.pnl_usd)}</dd></div>
+            <div><dt>Closed trades</dt><dd>{number(totals.trades, 0)}</dd></div>
+            <div><dt>Wins / losses</dt><dd>{number(totals.wins, 0)} / {number(totals.losses, 0)}</dd></div>
+            <div><dt>Active days</dt><dd>{number(totals.active_days, 0)}</dd></div>
+          </dl>
+          {view === "calendar" ? <>
           <div className="calendar-grid" role="grid" aria-label={`Daily realized P&L for ${monthLabel(month)} in ${text(result.timezone)}`}>
             {WEEKDAYS.map((day) => <div key={day} className="calendar-weekday" role="columnheader">{day}</div>)}
             {Array.from({ length: blanks }, (_, i) => <div key={`blank-${i}`} className="calendar-blank" aria-hidden="true" />)}
             {days.map((date) => {
               const day = byDate.get(date);
-              const value = day ? numeric(day.pnl_usd) : null;
+              const value = numeric(day?.pnl_usd);
               const dayOfMonth = Number(date.slice(-2));
               if (!day) {
                 return <div key={date} className="calendar-day empty" role="gridcell" aria-label={`${date}, no closes`}>
@@ -87,15 +97,35 @@ export function PerformanceCalendar() {
                 className={`calendar-day ${tone(value)}${active ? " active" : ""}`}
                 aria-pressed={active}
                 aria-label={`${date}: ${usd(day.pnl_usd)} across ${number(day.trades, 0)} closes`}
-                onClick={() => setSelected(active ? null : date)}>
+                title={`${date}: ${usd(day.pnl_usd)}`} onClick={() => toggle(date)}>
                 <span className="calendar-date">{dayOfMonth}</span>
-                <span className="calendar-pnl">{usd(day.pnl_usd)}</span>
+                <span className="calendar-pnl"><span className="pnl-exact">{usd(day.pnl_usd)}</span><span className="pnl-compact">{gridAmount(value)}</span></span>
                 <span className="calendar-count">{number(day.trades, 0)} {Number(day.trades) === 1 ? "close" : "closes"}</span>
               </button>;
             })}
           </div>
-          {!byDate.size && <EmptyState title="No closes in this month" detail="Pick another month, or check back after the next close." />}
+          {byDate.size > 0 && <p className="pnl-hint" aria-live="polite">
+            {selected && selectedDay
+              ? <>{Number(selected.slice(-2))} {monthLabel(month)} · <strong>{usd(selectedDay.pnl_usd)}</strong> · {number(selectedDay.trades, 0)} {Number(selectedDay.trades) === 1 ? "close" : "closes"}</>
+              : "Rounded USD · Tap a day for exact P&L and trades."}
+          </p>}
           {selected && <CalendarDayDetail date={selected} onClose={() => setSelected(null)} />}
+          </> : <div className="pnl-day-list">
+            {days.slice().reverse().map(date => {
+              const day = byDate.get(date);
+              if (!day) return null;
+              return <div key={date}>
+                <button type="button" aria-expanded={selected === date} onClick={() => toggle(date)}>
+                  <time dateTime={date}>{Number(date.slice(-2))} {MONTH_NAMES[Number(date.slice(5, 7)) - 1].slice(0, 3)}</time>
+                  <span>{number(day.trades, 0)} {Number(day.trades) === 1 ? "close" : "closes"}</span>
+                  <strong className={tone(numeric(day.pnl_usd))}>{usd(day.pnl_usd)}</strong>
+                  <span aria-hidden="true">{selected === date ? "−" : "+"}</span>
+                </button>
+                {selected === date && <CalendarDayDetail date={date} onClose={() => setSelected(null)} />}
+              </div>;
+            })}
+          </div>}
+          {!byDate.size && <EmptyState title="No closes in this month" detail="Pick another month, or check back after the next close." />}
         </>}
   </Panel>;
 }
@@ -110,7 +140,7 @@ function CalendarDayDetail({ date, onClose }: { date: string; onClose: () => voi
     <header>
       <div>
         <strong>{date}</strong>
-        <span className="muted"> · {text(result.timezone, "Asia/Jakarta (UTC+7)")}</span>
+        <span className="muted">{text(result.timezone, "Asia/Jakarta (UTC+7)")}</span>
       </div>
       <button className="button secondary" onClick={onClose}>Close</button>
     </header>

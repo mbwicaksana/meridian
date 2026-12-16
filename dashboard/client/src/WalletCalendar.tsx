@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api, asRows, number, pct, text, type RecordValue } from "./api";
 import { Panel, PageHeader, LoadingState, ErrorState } from "./components";
 import { DownloadPnlCard, cardNumber, cardTime } from "./PnlCard";
+import { CalendarSwitch, MonthNavigation, type CalendarView } from "./CalendarControls";
 
 const localDate = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
 const reportDate = (value: unknown) => {
@@ -11,8 +12,24 @@ const reportDate = (value: unknown) => {
 };
 const sol = (value: unknown) => value == null ? "—" : `${number(Number(value) / 1e9, 6)} SOL`;
 const time = (value: unknown) => value ? new Date(String(value)).toLocaleString("en-GB", { timeZone: "Asia/Jakarta" }) + " WIB" : "—";
+const tone = (value: number | null) => !value ? "flat" : value > 0 ? "gain" : "loss";
+const signedSol = (value: number) => `${value > 0 ? "+" : ""}${sol(value)}`;
+const largeAmount = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 0 });
+function compactSol(lamports: number) {
+  if (lamports === 0) return "0";
+  const amount = Math.abs(lamports) / 1e9;
+  const sign = lamports > 0 ? "+" : "−";
+  if (amount < .001) return `${sign}<.01`;
+  if (amount < .01) return sign + amount.toFixed(3).slice(1);
+  if (amount >= 99.95) return sign + largeAmount.format(amount);
+  return sign + amount.toFixed(amount >= 9.995 ? 1 : 2);
+}
+
 export function WalletCalendar() {
-  const [month, setMonth] = useState(reportDate(localDate()).slice(0, 7));
+  const today = localDate();
+  const latestReport = reportDate(today);
+  const [month, setMonth] = useState(latestReport.slice(0, 7));
+  const [view, setView] = useState<CalendarView>("calendar");
   const [selected, setSelected] = useState<string | null>(null);
   const [signature, setSignature] = useState("");
   const [saving, setSaving] = useState(false);
@@ -34,7 +51,19 @@ export function WalletCalendar() {
   }));
   const [year, m] = month.split("-").map(Number);
   const blanks = (new Date(Date.UTC(year, m - 1, 1)).getUTCDay() + 6) % 7;
-  const days = new Date(Date.UTC(year, m, 0)).getUTCDate();
+  const monthDate = new Date(Date.UTC(year, m - 1, 1));
+  const monthLabel = monthDate.toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+  const monthShort = monthDate.toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" });
+  const days = Array.from({ length: new Date(Date.UTC(year, m, 0)).getUTCDate() }, (_, i) => {
+    const date = `${month}-${String(i + 1).padStart(2, "0")}`;
+    const row = rows.find(d => d.date === date);
+    const delta = row?.status === "captured" ? cardNumber(row.delta_lamports) : null;
+    const status = row?.status === "captured" ? "Baseline" : date < "2026-11-03" || date >= today ? "—"
+      : date < latestReport ? "No snapshot" : row?.status === "open_positions" ? "Waiting" : "Pending";
+    const label = delta === null ? status : signedSol(delta);
+    const compact = delta !== null ? compactSol(delta) : status === "Baseline" ? "Base" : status === "No snapshot" ? "N/A" : status === "—" ? "—" : "…";
+    return { date, day: i + 1, delta, label, compact, row };
+  });
   const chosen = rows.find(d => d.date === selected);
   const dailyChange = cardNumber(chosen?.delta_lamports);
   const allCaptures = rows.filter(d => d.status === "captured").sort((a, b) => String(a.captured_at).localeCompare(String(b.captured_at)));
@@ -59,7 +88,26 @@ export function WalletCalendar() {
     .filter(f => f.wallet === last.wallet && cardNumber(f.lamports) !== null && Number(f.lamports) > 0)
     .reduce((sum, f) => sum + Number(f.lamports), 0) : null;
   const move = (n: number) => { setMonth(new Date(Date.UTC(year, m - 1 + n, 1)).toISOString().slice(0, 7)); setSelected(null); };
-  return <div className="page"><PageHeader eyebrow="Wallet" title="Wallet Calendar" intro="Daily SOL balance changes · WIB" actions={<button className="button secondary" aria-expanded={showFlows} aria-controls="wallet-flows" onClick={() => setShowFlows(!showFlows)}>{showFlows ? "Hide transfers" : "Deposits & withdrawals"}</button>} />
+  const toggle = (date: string) => setSelected(current => current === date ? null : date);
+  const detail = selected && <section className="calendar-detail wallet-day-detail" aria-label={`Wallet report for ${selected}`}>
+    <header>
+      <div><strong>{selected}</strong><span className="muted">Report date · WIB</span></div>
+      <button className="button secondary" onClick={() => setSelected(null)}>Close</button>
+    </header>
+    <dl className="definition-list">
+      <div><dt>Balance</dt><dd>{sol(chosen?.lamports)}</dd></div>
+      {dailyChange !== null && <div><dt>Daily change</dt><dd className={tone(dailyChange)}>{signedSol(dailyChange)} · {pct(chosen?.delta_pct)}</dd></div>}
+      <div><dt>Captured</dt><dd>{time(chosen?.captured_at)}</dd></div>
+      {dailyChange === null && <div><dt>Status</dt><dd>{chosen?.status === "open_positions" ? "Waiting for positions to close" : days.find(d => d.date === selected)?.label}</dd></div>}
+      {chosen?.status === "captured" && !!chosen.previous_date && <>
+        <div><dt>Previous snapshot</dt><dd>{text(chosen.previous_date)}</dd></div>
+        <div><dt>Recorded deposits</dt><dd>{sol(chosen.deposits_lamports)}</dd></div>
+        <div><dt>Recorded withdrawals</dt><dd>{sol(chosen.withdrawals_lamports)}</dd></div>
+      </>}
+    </dl>
+    {chosen?.status === "captured" && !!chosen.previous_date && dailyChange !== null && <DownloadPnlCard data={{ title: "Daily wallet change", date: `Report ${selected} · Snapshot ${cardTime(chosen.captured_at)}`, value: dailyChange / 1e9, unit: "SOL", filename: `meridian-wallet-${selected}.png` }} disabledReason={query.isError ? "Snapshot could not be refreshed." : undefined} />}
+  </section>;
+  return <div className="page wallet-page"><PageHeader eyebrow="Wallet" title="Wallet Calendar" intro="Daily SOL balance changes · WIB" actions={<button className="button secondary" aria-expanded={showFlows} aria-controls="wallet-flows" onClick={() => setShowFlows(!showFlows)}>{showFlows ? "Hide transfers" : "Deposits & withdrawals"}</button>} />
     {showFlows && <section id="wallet-flows"><Panel title="Deposits & withdrawals" kicker="Keep your daily change accurate">
       <div className="wallet-flow-layout"><form className="wallet-flow-form" onSubmit={e => { e.preventDefault(); if (!saving && signature.trim()) void addFlow(); }}>
         <p className="muted">Record an external SOL transfer. We verify its amount, direction and time on-chain.</p>
@@ -72,24 +120,48 @@ export function WalletCalendar() {
         {!asRows(query.data?.capital_flows).length ? <p className="muted">No transfers recorded yet.</p> : <ul>{[...asRows(query.data?.capital_flows)].sort((a, b) => String(b.occurred_at).localeCompare(String(a.occurred_at))).map(f => <li key={String(f.signature)}><div><strong>{Number(f.lamports) > 0 ? "Deposit" : "Withdrawal"}</strong><time>{time(f.occurred_at)}</time></div><strong>{Number(f.lamports) > 0 ? "+" : "−"}{sol(Math.abs(Number(f.lamports)))}</strong></li>)}</ul>}
       </div></div>
     </Panel></section>}
-    <Panel title={new Date(Date.UTC(year, m - 1, 1)).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" })} action={<div className="button-row"><button className="button secondary" onClick={() => move(-1)}>‹ Prev</button><button className="button secondary" onClick={() => move(1)}>Next ›</button></div>}>
-      <div className="calendar-totals"><span title="Latest snapshot balance plus recorded deposits minus recorded withdrawals after that snapshot; not a live RPC balance">Current Balance <strong>{sol(currentBalance)}</strong><small className="muted">Snapshot + recorded transfers</small></span><span title="All verified deposits recorded for this wallet, across all months">Total Deposits <strong>{sol(totalDeposits)}</strong></span><span title="Capital-flow-adjusted change through the latest snapshot">Total Profit <strong>{sol(totalProfit)}</strong></span><span title="Verified withdrawals recorded since this wallet's baseline, including after the latest snapshot">Total Withdrawn <strong>{sol(totalWithdrawn)}</strong></span><span title="Total Profit minus Total Withdrawn">Remaining Profit <strong>{sol(remainingProfit)}</strong></span></div>
-      {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <div className="calendar-grid" role="grid" aria-label="Daily SOL wallet balance">
-        {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(d => <div className="calendar-weekday" key={d}>{d}</div>)}
-        {Array.from({ length: blanks }, (_, i) => <div className="calendar-blank" key={`b${i}`} />)}
-        {Array.from({ length: days }, (_, i) => {
-          const date = `${month}-${String(i + 1).padStart(2, "0")}`;
-          const row = rows.find(d => d.date === date);
-          const delta = Number(row?.delta_lamports ?? 0);
-          const status = row?.status === "captured" ? (row.delta_lamports == null ? "Baseline" : `${delta > 0 ? "+" : ""}${sol(row.delta_lamports)}`) : date < "2026-11-03" || date >= localDate() ? "—" : date < reportDate(localDate()) ? "No snapshot" : row?.status === "open_positions" ? "Waiting" : "Pending";
-          return <button key={date} className={`calendar-day ${delta > 0 ? "gain" : delta < 0 ? "loss" : "flat"}${selected === date ? " active" : ""}`} onClick={() => setSelected(selected === date ? null : date)} aria-pressed={selected === date}><span className="calendar-date">{i + 1}</span><span className="calendar-pnl">{status}</span></button>;
-        })}
+    {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <>
+    <section className="panel wallet-summary" aria-label="All-time wallet summary">
+      <p className="eyebrow">Current balance</p>
+      <strong className="wallet-balance">{sol(currentBalance)}</strong>
+      <p className="muted">Latest snapshot + recorded transfers</p>
+      <dl className="pnl-month-summary">
+        <div><dt>Total deposits</dt><dd>{sol(totalDeposits)}</dd></div>
+        <div><dt>Total withdrawn</dt><dd>{sol(totalWithdrawn)}</dd></div>
+        <div><dt>Total profit</dt><dd className={tone(totalProfit)}>{sol(totalProfit)}</dd></div>
+        <div><dt>Remaining profit</dt><dd className={tone(remainingProfit)}>{sol(remainingProfit)}</dd></div>
+      </dl>
+    </section>
+    <Panel title="Daily change" kicker="SOL · WIB (UTC+7)" action={<CalendarSwitch view={view} onChange={setView} />}>
+      <MonthNavigation label={monthLabel} move={move} canAdvance={month < latestReport.slice(0, 7)} />
+      {view === "calendar" ? <>
+        <div className="calendar-grid" role="grid" aria-label={`Daily SOL changes for ${monthLabel}`}>
+          {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(d => <div className="calendar-weekday" role="columnheader" key={d}>{d}</div>)}
+          {Array.from({ length: blanks }, (_, i) => <div className="calendar-blank" key={`b${i}`} aria-hidden="true" />)}
+          {days.map(({ date, day, delta, label, compact }) => (
+            <button key={date} type="button" role="gridcell" disabled={label === "—"}
+              className={`calendar-day ${tone(delta)}${selected === date ? " active" : ""}${label === "—" ? " empty" : ""}`}
+              onClick={() => toggle(date)} aria-pressed={selected === date} aria-label={`${date}: ${label}`} title={`${date}: ${label}`}>
+              <span className="calendar-date">{day}</span>
+              <span className="calendar-pnl"><span className="pnl-exact">{label}</span><span className="pnl-compact">{compact}</span></span>
+            </button>
+          ))}
+        </div>
+        <p className="pnl-hint" aria-live="polite">{selected ? `${selected} · ${days.find(d => d.date === selected)?.label}` : "Rounded SOL · Tap a day for the full amount."}</p>
+        {detail}
+      </> : <div className="pnl-day-list">
+        {days.every(day => day.label === "—") && <p className="muted">No wallet reports for this month.</p>}
+        {days.slice().reverse().map(({ date, day, label, delta, row }) => label !== "—" && <div key={date}>
+          <button type="button" aria-expanded={selected === date} onClick={() => toggle(date)}>
+            <time dateTime={date}>{day} {monthShort}</time>
+            <span>{delta === null ? "" : pct(row?.delta_pct)}</span>
+            <strong className={tone(delta)}>{label}</strong>
+            <span aria-hidden="true">{selected === date ? "−" : "+"}</span>
+          </button>
+          {selected === date && detail}
+        </div>)}
       </div>}
-      {selected && <section className="calendar-detail wallet-day-detail"><header><div><h3>{selected}</h3><span className="muted">Report date · snapshot scheduled the following day (WIB)</span></div><div className="button-row">
-        {chosen?.status === "captured" && !!chosen.previous_date && dailyChange !== null && <DownloadPnlCard data={{ title: "Daily wallet change", date: `Report ${selected} · Snapshot ${cardTime(chosen.captured_at)}`, value: dailyChange / 1e9, unit: "SOL", filename: `meridian-wallet-${selected}.png` }} disabledReason={query.isError ? "Snapshot could not be refreshed." : undefined} />}
-        <button className="button secondary" onClick={() => setSelected(null)}>Close</button></div></header>
-        <dl className="definition-list"><div><dt>Balance</dt><dd>{sol(chosen?.lamports)}</dd></div><div><dt>Change since {text(chosen?.previous_date, "baseline")}</dt><dd>{sol(chosen?.delta_lamports)} · {pct(chosen?.delta_pct)}</dd></div><div><dt>Captured</dt><dd>{time(chosen?.captured_at)}</dd></div>{chosen?.status === "open_positions" && <div><dt>Status</dt><dd>Waiting for positions to close</dd></div>}
-        {chosen?.status === "captured" && !!chosen.previous_date && <><div><dt>Recorded deposits</dt><dd>{sol(chosen.deposits_lamports)}</dd></div><div><dt>Recorded withdrawals</dt><dd>{sol(chosen.withdrawals_lamports)}</dd></div></>}</dl></section>}
       <details><summary>How it works</summary><p>Daily changes exclude recorded external deposits and withdrawals. Unrecorded transfers still affect the result. Network fees remain included. This is wallet balance change, not settled trading profit. Snapshots start at 00:30 WIB and retry every 10 minutes until positions are empty. Missing days are not backfilled; corrections apply between actual snapshot timestamps.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
-    </Panel></div>;
+    </Panel></>}
+  </div>;
 }

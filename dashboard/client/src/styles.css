@@ -501,12 +501,6 @@ tr.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -
 
 /* v2.6.2 performance calendar: per-day realized P&L on the WIB local day. */
 
-.calendar-totals { display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 16px; color: var(--muted); font-size: 10px; }
-.calendar-totals strong { margin-left: 6px; font-family: "JetBrains Mono", monospace; font-size: 11px; }
-.calendar-totals .signed.gain { color: var(--success); }
-.calendar-totals .signed.loss { color: var(--error); }
-.calendar-totals .signed.flat { color: var(--body); }
-
 .calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
 .calendar-weekday { padding: 6px 4px; color: var(--muted); font-size: 9px; font-weight: 600; text-align: center; text-transform: uppercase; }
 .calendar-blank { min-height: 68px; }
@@ -547,13 +541,70 @@ button.calendar-day.active { border-color: var(--primary); box-shadow: inset 0 0
 .calendar-close-head .signed.loss { color: var(--error); }
 .calendar-close-meta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; color: var(--muted); font-size: 9px; }
 
-@media (max-width: 720px) {
-  .calendar-grid { gap: 4px; }
-  .calendar-day, .calendar-blank { min-height: 58px; }
-  .calendar-day { padding: 6px; }
-  .calendar-pnl { font-size: 10px; }
-  .calendar-count { display: none; }
-  .calendar-totals { gap: 12px; }
+/* Size the P&L grid against the panel, including tablet layouts with a sidebar. */
+:is(.performance-page, .wallet-page) { font-variant-numeric: tabular-nums; }
+:is(.performance-page, .wallet-page) .panel { container-type: inline-size; }
+.calendar-pnl { overflow-wrap: anywhere; max-width: 100%; }
+.performance-page .calendar-close-head strong { min-width: 0; overflow-wrap: anywhere; }
+.performance-page .calendar-close-head .signed { white-space: nowrap; }
+.calendar-detail > header .muted { display: block; font-size: 11px; margin-top: 3px; }
+.performance-page .calendar-closes { margin-top: 8px; }
+.pnl-switch { display: flex; gap: 3px; padding: 3px; border-radius: 9px; background: var(--soft); }
+.pnl-switch button { min-height: 34px; padding: 0 14px; border: 0; border-radius: 6px; color: var(--muted); font-size: 12px; background: none; cursor: pointer; }
+.pnl-switch button[aria-pressed="true"] { color: var(--ink); font-weight: 600; background: var(--card); box-shadow: 0 1px 3px #0002; }
+.pnl-month { display: flex; justify-content: space-between; align-items: center; margin: 0 0 18px; color: var(--ink); font-size: 15px; }
+.pnl-month .button { width: 42px; padding: 0; font-size: 22px; line-height: 1; }
+.pnl-month-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; padding: 16px 0; margin: 0 0 14px; border-block: 1px solid var(--hairline); }
+.pnl-month-summary dt { color: var(--muted); font-size: 11px; }
+.pnl-month-summary dd { font-size: 15px; font-weight: 600; margin: 4px 0 0; overflow-wrap: anywhere; }
+:is(.performance-page, .wallet-page) :is(.gain:not(.calendar-day), .calendar-day.gain .calendar-pnl) { color: color-mix(in srgb, var(--success) 80%, var(--ink)); }
+:is(.performance-page, .wallet-page) :is(.loss:not(.calendar-day), .calendar-day.loss .calendar-pnl) { color: color-mix(in srgb, var(--error) 82%, var(--ink)); }
+.pnl-hint, .pnl-compact { display: none; }
+.pnl-day-list > div > button { display: grid; width: 100%; grid-template-columns: 4em 1fr auto 12px; gap: 8px; align-items: center; padding: 15px 0; text-align: left; border: 0; border-bottom: 1px solid var(--hairline); color: var(--ink); background: transparent; cursor: pointer; font-size: 13px; }
+.pnl-day-list button span { color: var(--muted); font-size: 11px; }
+.pnl-day-list button span[aria-hidden] { font-size: 16px; text-align: right; }
+.pnl-day-list .calendar-detail { margin: 8px 0; }
+@container (max-width: 780px) {
+  .calendar-grid { gap: clamp(3px, 1cqw, 6px); }
+  .calendar-day, .calendar-blank { min-height: clamp(50px, 15cqw, 64px); }
+  .calendar-day { padding: 5px 0; align-items: center; justify-content: center; gap: 6px; text-align: center; border-radius: 7px; }
+  .calendar-weekday { padding: 6px 0; }
+  .calendar-date { font-size: 11px; color: var(--body); font-weight: 500; }
+  .calendar-pnl, .calendar-none { font: 600 clamp(9px, 3.3cqw, 13px)/1.2 Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: -.025em; }
+  .calendar-count, .pnl-exact { display: none; }
+  .pnl-compact { display: inline; }
+  .pnl-hint { display: block; margin: 14px 0 0; color: var(--muted); font-size: 11px; line-height: 1.45; }
+}
+@container (max-width: 480px) {
+  .pnl-month-summary, .performance-page .calendar-detail-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pnl-month-summary > div:nth-child(even) { text-align: right; }
+  .calendar-detail { padding: 12px; background: var(--soft); }
+  .performance-page .calendar-close-meta { gap: 5px 10px; font-size: 11px; }
+  .performance-page .calendar-close-head strong, .performance-page .calendar-close-head .signed { font-size: 12px; }
+  .pnl-day-list > div > button { font-size: 12px; gap: 6px; }
+}
+@media (max-width: 767px) {
+  :is(.performance-page, .wallet-page) { padding: 28px 12px 44px; }
+  :is(.performance-page, .wallet-page) .page-header { margin: 0 6px 24px; }
+  :is(.performance-page, .wallet-page) .page-header h1 { font-size: 2.6rem; margin-bottom: 10px; }
+  :is(.performance-page, .wallet-page) .lede { font-size: 13px; line-height: 1.5; }
+  :is(.performance-page, .wallet-page) .eyebrow { margin-bottom: 8px; }
+  .performance-page .metric-grid { grid-template-columns: repeat(2, minmax(0,1fr)); margin: 0 6px 18px; border-top: 1px solid var(--hairline); }
+  .performance-page .metric { padding: 14px 6px 14px 0; border: 0; }
+  .performance-page .metric:nth-child(even) { padding-left: 14px; border-left: 1px solid var(--hairline); }
+  .performance-page .metric:nth-child(n+3) { border-top: 1px solid var(--hairline); }
+  .performance-page .metric > span { margin-bottom: 6px; font-size: 10px; letter-spacing: .04em; }
+  .performance-page .metric strong { font: 600 clamp(17px, 5vw, 23px)/1.25 Inter, system-ui, sans-serif; letter-spacing: -.03em; }
+  :is(.performance-page, .wallet-page) .panel { margin-bottom: 14px; padding: 18px 14px; }
+  :is(.performance-page, .wallet-page) .panel-head { align-items: flex-start; flex-direction: column; gap: 14px; margin-bottom: 16px; }
+  :is(.performance-page, .wallet-page) .panel h2 { font-size: 1.55rem; }
+  .performance-page .chart { height: clamp(176px, 52vw, 250px); }
+  .performance-page .split { gap: 0; }
+  .performance-page .definition-list > div { grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 12px; }
+  .performance-page .definition-list dt { font-size: 12px; overflow-wrap: anywhere; }
+  .performance-page .definition-list dd { text-align: right; }
+  .pnl-switch { width: 100%; }
+  .pnl-switch button { flex: 1; min-height: 36px; }
 }
 
 /* v2.7.0 close path: the shape of a trade, and live out-of-range time. */
@@ -587,22 +638,45 @@ button.calendar-day.active { border-color: var(--primary); box-shadow: inset 0 0
 .helius-quota-bar::-webkit-progress-value { background: currentColor; border-radius: 999px; }
 .helius-quota-bar::-moz-progress-bar { background: currentColor; border-radius: 999px; }
 .helius-quota small { display: block; margin-top: .5rem; color: var(--muted); font-size: .75rem; }
+.wallet-balance { display: block; color: var(--ink); font-size: clamp(23px, 6.5cqw, 32px); letter-spacing: -.035em; overflow-wrap: anywhere; }
+.wallet-summary .muted { margin: 5px 0 18px; line-height: 1.5; }
+.wallet-summary .pnl-month-summary { margin: 0; padding-bottom: 0; border-bottom: none; }
+.wallet-summary dd { font-size: clamp(12px, 4.15cqw, 16px); letter-spacing: -.02em; }
+.wallet-page .calendar-day:disabled { cursor: default; border-color: var(--hairline); }
+.wallet-page .calendar-pnl { font-family: inherit; }
+.wallet-page details { margin-top: 16px; border-top: 1px solid var(--hairline); font-size: 12px; line-height: 1.6; color: var(--muted); }
+.wallet-page details summary { padding: 14px 0 4px; cursor: pointer; font-weight: 600; color: var(--body); }
+.wallet-page details p { margin: 8px 0 0; }
+.wallet-page .pnl-day-list strong { overflow-wrap: anywhere; text-align: right; }
+.wallet-day-detail .definition-list > div { grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); align-items: baseline; gap: 10px; }
+.wallet-day-detail .definition-list dt { font-size: 11px; }
+.wallet-day-detail .definition-list dd { text-align: right; }
+.wallet-day-detail .definition-list + div { margin-top: 16px; }
 .wallet-flow-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 32px; }
 .wallet-flow-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .wallet-flow-form p { margin: 0 0 8px; }
 .wallet-flow-form input { width: 100%; min-width: 0; box-sizing: border-box; }
 .wallet-flow-form .button { align-self: flex-start; margin-top: 8px; }
 .wallet-flow-history { min-width: 0; }
-.wallet-flow-history h3, .wallet-day-detail h3 { margin: 0 0 8px; }
+.wallet-flow-history h3 { margin: 0 0 8px; }
 .wallet-flow-history ul { list-style: none; padding: 0; margin: 0; max-height: 300px; overflow-y: auto; }
-.wallet-flow-history li { display: flex; justify-content: space-between; gap: 16px; padding: 16px 0; border-bottom: 1px solid #ffffff14; }
+.wallet-flow-history li { display: flex; justify-content: space-between; gap: 12px; padding: 16px 0; border-bottom: 1px solid var(--hairline); }
 .wallet-flow-history li > div { display: flex; flex-direction: column; gap: 6px; }
 .wallet-flow-history time { font-size: 12px; opacity: .65; }
 .wallet-flow-history li > strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .wallet-flow-message { overflow-wrap: anywhere; }
-.wallet-day-detail header { flex-wrap: wrap; gap: 16px; }
-@media (max-width: 700px) {
-  .wallet-flow-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; }
+@container (max-width: 700px) {
+  .wallet-summary .pnl-month-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wallet-summary .pnl-month-summary > div:nth-child(even) { text-align: right; }
+  .wallet-flow-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; font-size: 13px; line-height: 1.5; }
   .wallet-flow-form .button { align-self: stretch; }
-  .wallet-day-detail header > .button-row { width: 100%; flex-wrap: wrap; }
+}
+@container (max-width: 360px) {
+  .wallet-page .pnl-day-list > div > button { grid-template-columns: auto 1fr auto 12px; font-size: 11px; }
+  .wallet-page .calendar-pnl { font-size: clamp(9px, 3.1cqw, 11px); }
+}
+@media (max-width: 767px) {
+  .wallet-page .page-actions { margin-top: 13px; }
+  .wallet-page .page-header h1 { font-size: clamp(2rem, 9.5vw, 2.6rem); }
+  .wallet-page .page-header { margin-bottom: 18px; }
 }

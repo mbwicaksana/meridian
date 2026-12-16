@@ -213,12 +213,53 @@ function TradeDrawer({ trade, onClose }: { trade: RecordValue; onClose: () => vo
   </Drawer>;
 }
 
+const curveDate = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Jakarta", day: "numeric", month: "short" });
+const curveAmount = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
+
 export function PerformancePage() {
   const query = useApi("/api/performance", ["series", "trades", "points"]);
   const rows = query.data?.rows ?? [];
   const summary = query.data?.record ?? {};
-  const option = useMemo<EChartsOption>(() => ({ animation: false, grid: { left: 54, right: 18, top: 22, bottom: 40 }, tooltip: { trigger: "axis" }, xAxis: { type: "category", data: rows.map((row) => dateTime(find(row, "date", "timestamp", "closed_at"))), axisLabel: { color: "#8e8b82", hideOverlap: true }, axisLine: { lineStyle: { color: "rgba(142,139,130,.45)" } } }, yAxis: { type: "value", axisLabel: { color: "#8e8b82", formatter: "${value}" }, splitLine: { lineStyle: { color: "rgba(142,139,130,.18)" } } }, series: [{ type: "line", smooth: 0.25, showSymbol: false, lineStyle: { color: "#cc785c", width: 3 }, areaStyle: { color: "rgba(204,120,92,.12)" }, data: rows.map((row) => Number(find(row, "cumulative_pnl_usd", "equity", "pnl_usd")) || 0) }] }), [rows]);
-  return <div className="page"><PageHeader eyebrow="Yield, in context" title="Performance analytics" intro="Read return alongside hit rate, evidence coverage, and the operational choices that produced it." />{query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <><div className="metric-grid"><Metric label="Net realized" value={usd(find(summary, "net_pnl_usd", "realized_pnl_usd"))} /><Metric label="Win rate" value={pct(find(summary, "win_rate", "winRate"))} /><Metric label="Closed trades" value={number(find(summary, "total"), 0)} /><Metric label="Snapshot coverage" value={pct(find(summary, "snapshot_coverage_pct"))} /></div><Panel title="Cumulative realized return" kicker="Performance curve">{rows.length ? <Chart option={option} ariaLabel="Cumulative realized return chart" /> : <EmptyState title="No performance series yet" />}</Panel><PerformanceCalendar /><div className="split"><Panel title="Outcome distribution" kicker="Quality"><dl className="definition-list">{Object.entries(asRecord(find(summary, "outcomes", "distribution"))).sort((a, b) => Number(b[1]) - Number(a[1])).map(([code, count]) => <div key={code}><dt>{humanizeCode(code)}</dt><dd>{number(count, 0)}</dd></div>)}</dl></Panel><Panel title="Ledger quality" kicker="Coverage"><dl className="definition-list"><div><dt>Wins</dt><dd>{number(find(summary, "wins"), 0)}</dd></div><div><dt>Losses</dt><dd>{number(find(summary, "losses"), 0)}</dd></div><div><dt>Average P&amp;L</dt><dd>{pct(find(summary, "avg_pnl_pct"))}</dd></div><div><dt>Snapshot coverage</dt><dd>{pct(find(summary, "snapshot_coverage_pct"))}</dd></div></dl></Panel></div></>}</div>;
+  const option = useMemo<EChartsOption>(() => ({
+    animation: false,
+    grid: { left: 2, right: 6, top: 10, bottom: 4, outerBoundsMode: "same" },
+    tooltip: { trigger: "axis", confine: true, valueFormatter: value => usd(value) },
+    xAxis: {
+      type: "category", boundaryGap: false,
+      data: rows.map(row => text(find(row, "date", "timestamp", "closed_at"))),
+      axisLabel: { color: "#8e8b82", fontSize: 10, hideOverlap: true, margin: 12,
+        formatter: value => Number.isFinite(Date.parse(value)) ? curveDate.format(new Date(value)) : "—" },
+      axisTick: { show: false }, axisLine: { onZero: false, lineStyle: { color: "rgba(142,139,130,.45)" } },
+    },
+    yAxis: {
+      type: "value", splitNumber: 4,
+      axisLabel: { color: "#8e8b82", fontSize: 10, formatter: value => curveAmount.format(value) },
+      splitLine: { lineStyle: { color: "rgba(142,139,130,.18)" } },
+    },
+    series: [{ type: "line", name: "Realized P&L", smooth: false, showSymbol: false,
+      lineStyle: { color: "#cc785c", width: 2.5 }, areaStyle: { color: "rgba(204,120,92,.12)" },
+      data: rows.map(row => numeric(find(row, "cumulative_pnl_usd", "equity", "pnl_usd"))),
+    }],
+  }), [rows]);
+  return <div className="page performance-page">
+    <PageHeader eyebrow="Closed trades" title="Performance" intro="Realized P&L, win rate and outcomes across all closed trades." />
+    {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <>
+      <div className="metric-grid">
+        <Metric label="Net realized" value={usd(find(summary, "net_pnl_usd", "realized_pnl_usd"))} />
+        <Metric label="Win rate" value={pct(find(summary, "win_rate", "winRate"))} />
+        <Metric label="Closed trades" value={number(find(summary, "total"), 0)} />
+        <Metric label="Snapshot coverage" value={pct(find(summary, "snapshot_coverage_pct"))} />
+      </div>
+      <Panel title="Cumulative P&L" kicker="All time · USD">
+        {rows.length ? <Chart option={option} ariaLabel="Cumulative realized return chart" /> : <EmptyState title="No performance series yet" />}
+      </Panel>
+      <PerformanceCalendar />
+      <div className="split">
+        <Panel title="Outcome distribution" kicker="Quality"><dl className="definition-list">{Object.entries(asRecord(find(summary, "outcomes", "distribution"))).sort((a, b) => Number(b[1]) - Number(a[1])).map(([code, count]) => <div key={code}><dt>{humanizeCode(code)}</dt><dd>{number(count, 0)}</dd></div>)}</dl></Panel>
+        <Panel title="Ledger quality" kicker="Coverage"><dl className="definition-list"><div><dt>Wins</dt><dd>{number(find(summary, "wins"), 0)}</dd></div><div><dt>Losses</dt><dd>{number(find(summary, "losses"), 0)}</dd></div><div><dt>Average P&amp;L</dt><dd>{pct(find(summary, "avg_pnl_pct"))}</dd></div><div><dt>Snapshot coverage</dt><dd>{pct(find(summary, "snapshot_coverage_pct"))}</dd></div></dl></Panel>
+      </div>
+    </>}
+  </div>;
 }
 
 function DetailList({ record }: { record: RecordValue }) {
