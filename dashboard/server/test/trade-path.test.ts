@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { gzipSync } from 'node:zlib';
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -54,6 +55,18 @@ function fixture(options: { ticks?: number; suspicious?: number; day?: string; o
   if (lines.length) fs.writeFileSync(path.join(root, `logs/snapshots-${day}.jsonl`), lines.join("\n") + "\n");
   return root;
 }
+
+test('archived snapshots retain the live path and never double count during rotation', async () => {
+  const root = fixture({ticks:20, other:true, suspicious:2});
+  try {
+    const file = path.join(root,'logs/snapshots-2026-09-14.jsonl');
+    const current = await readTradePath(root,POSITION,DEPLOY,CLOSE);
+    fs.writeFileSync(file+'.gz',gzipSync(fs.readFileSync(file)));
+    assert.deepEqual(await readTradePath(root,POSITION,DEPLOY,CLOSE),current);
+    fs.unlinkSync(file);
+    assert.deepEqual(await readTradePath(root,POSITION,DEPLOY,CLOSE),{...current,scanned_files:['snapshots-2026-09-14.jsonl.gz']});
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
 
 test("a real tick stream becomes a bounded, ordered series", async () => {
   const root = fixture({ ticks: 500 });

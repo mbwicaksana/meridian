@@ -28,6 +28,7 @@ import { addSmartWallet, removeSmartWallet, listSmartWallets, checkSmartWalletsO
 import { getTokenInfo, getTokenHolders, getTokenNarrative } from "./token.js";
 import { config, reloadManagementConfig, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW } from "../config.js";
 import { buildScreeningCron } from "../screening-schedule.js";
+import { walletWriter } from "../wallet-write.js";
 import { evaluateScreeningBlackout, toScreeningBlackoutBlock } from "../screening-blackout.js";
 import { normalizeMeteoraTokenAgeEvidence, resolveDeploySizing, sizingConfigFrom } from "../deploy-sizing.js";
 import {
@@ -174,6 +175,11 @@ export function bufferedRawSwapAmount(rawAmount) {
 }
 
 export function applyCloseAutoSwapResult(result, swapResult, tokenLabel) {
+  if (swapResult?.skipped === true) {
+    result.auto_swapped = false;
+    result.auto_swap_skipped = swapResult.reason;
+    return null;
+  }
   if (swapResult?.success === true && swapResult?.tx) {
     result.auto_swapped = true;
     result.auto_swap_tx = swapResult.tx;
@@ -202,9 +208,10 @@ export async function swapBaseToSolWithRetry(baseMint, label = "auto-swap", opts
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     lastResult = await (async () => {
       const balance = await readBalance(baseMint);
-      const rawAmount = bufferedRawSwapAmount(balance?.raw_amount);
+      if (!/^\d+$/.test(String(balance?.raw_amount ?? ""))) return { success: false, error: "token_balance_unavailable" };
+      const rawAmount = bufferedRawSwapAmount(balance.raw_amount);
       if (!rawAmount) {
-        return { success: false, error: "token_balance_below_atomic_buffer", terminal: true };
+        return { success: false, skipped: true, reason: "token_balance_below_atomic_buffer", terminal: true };
       }
       return executeSwap({
         input_mint: baseMint,
@@ -213,8 +220,15 @@ export async function swapBaseToSolWithRetry(baseMint, label = "auto-swap", opts
       });
     })().catch((error) => ({ success: false, error: error.message }));
 
+    if (lastResult?.skipped) {
+      log("swap_skip", `${label}: ${lastResult.reason}`);
+      return lastResult;
+    }
     if (lastResult?.dry_run === true) return lastResult;
     if (lastResult?.success === true && lastResult?.tx) return lastResult;
+    if (lastResult?.ambiguous || lastResult?.success === true || lastResult?.tx) {
+      return { ...lastResult, success: false, ambiguous: true, error: lastResult?.error || 'missing transaction signature' };
+    }
 
     const message = lastResult?.error || "missing tx or success=false";
     log("swap_warn", `${label} failed (attempt ${attempt}/${attempts}): ${message}`);
@@ -222,9 +236,6 @@ export async function swapBaseToSolWithRetry(baseMint, label = "auto-swap", opts
     if (attempt < attempts) await sleep(delayMs);
   }
 
-  if (lastResult?.success === true && !lastResult?.tx) {
-    return { ...lastResult, success: false, error: "missing transaction signature" };
-  }
   return lastResult || { success: false, error: `${label} failed after retries` };
 }
 
@@ -325,8 +336,8 @@ async function resolveClosePoolName(poolAddress) {
 export async function normalizeCloseNotificationPayload(result, args, overrides = {}) {
   const tracked = overrides.tracked ?? getTrackedPosition(args?.position_address);
   const poolAddress = firstPresentCloseText(result?.pool, tracked?.pool, args?.pool_address);
-  const { livePoolName, cachedPoolName } =
-    overrides.poolNames ?? await resolveClosePoolName(poolAddress);
+  const { livePoolName, cachedPoolName } = overrides.poolNames ??
+    (result?.pool_name || tracked?.pool_name ? {} : await resolveClosePoolName(poolAddress));
   const trackedClaimedFeesUsd = firstPresentCloseNumber(
     result?.tracked_total_fees_claimed_usd,
     tracked?.total_fees_claimed_usd,
@@ -786,6 +797,8 @@ const toolMap = {
       minTokenAgeHours: ["screening", "minTokenAgeHours"],
       maxTokenAgeHours: ["screening", "maxTokenAgeHours"],
       athFilterPct:     ["screening", "athFilterPct"],
+      requireOkxRiskCheck: ["screening", "requireOkxRiskCheck"],
+      blockOkxRugpull: ["screening", "blockOkxRugpull"],
       loneCandidateMinDegen: ["screening", "loneCandidateMinDegen"],
       minFeePerTvl24h: ["management", "minFeePerTvl24h"],
       // management
@@ -1183,6 +1196,11 @@ let deployExecutionBusy = false;
 
 export async function executeTool(name, args = {}, context = {}) {
   const normalizedName = name.replace(/<.*$/, "").replace(/^default_api[._]/, "").trim();
+  const execute = () => executeWithContext(name, normalizedName, args, context);
+  return WRITE_TOOLS.has(normalizedName) ? walletWriter.run(normalizedName, args.position_address, execute) : execute();
+}
+
+async function executeWithContext(name, normalizedName, args, context) {
   if (normalizedName !== "deploy_position") return executeToolUnlocked(name, args, {
     protectionObservation: context.protectionObservation ?? null,
   });
@@ -1359,7 +1377,7 @@ async function executeToolUnlocked(name, args, deployContext) {
       success,
     });
 
-    if (success) {
+    if (success && !result?.already_accounted && !result?.dry_run) {
       if (name === "swap_token" && result.tx) {
         notifySwap({ inputSymbol: args.input_mint?.slice(0, 8), outputSymbol: args.output_mint === "So11111111111111111111111111111111111111112" || args.output_mint === "SOL" ? "SOL" : args.output_mint?.slice(0, 8), amountIn: result.amount_in, amountOut: result.amount_out, tx: result.tx }).catch(() => {});
       } else if (name === "deploy_position") {
@@ -1388,6 +1406,7 @@ async function executeToolUnlocked(name, args, deployContext) {
         // Auto-swap base token back to SOL unless user said to hold
         if (!args.skip_swap && result.base_mint) {
           try {
+            await walletWriter.resumeClose(args.position_address);
             const tokenLabel = result.base_mint.slice(0, 8);
             log("executor", `Auto-swapping ${tokenLabel} raw wallet balance back to SOL`);
             const swapResult = await swapBaseToSolWithRetry(result.base_mint, "close auto-swap");
@@ -1421,8 +1440,8 @@ async function executeToolUnlocked(name, args, deployContext) {
             if (token && token.usd >= 0.10) {
               log("executor", `Auto-swapping claimed ${token.symbol || result.base_mint.slice(0, 8)} ($${token.usd.toFixed(2)}) back to SOL`);
               const swapResult = await swapBaseToSolWithRetry(result.base_mint, "claim auto-swap");
-              if (swapResult?.dry_run === true) {
-                log("executor", "Auto-swap after claim simulated in DRY_RUN mode");
+              if (swapResult?.dry_run === true || swapResult?.skipped) {
+                log("executor", `Auto-swap after claim skipped: ${swapResult.reason ?? 'DRY_RUN'}`);
               } else if (swapResult?.success !== true || !swapResult?.tx) {
                 log("executor_warn", `Auto-swap after claim exhausted retries: ${swapResult?.error || "missing transaction signature"}`);
               }
@@ -1567,6 +1586,10 @@ export function evaluateStopLossClosePreflight({
   if (matches.length !== 1) return stopLossPreflightOutcome("blocked_malformed_scan");
 
   const position = matches[0];
+  if (position.deposits_missing_raw || position.deposits_missing || position.pnl_fallback ||
+      (config.management?.stopLossSuppressPriceFailure && (position.price_missing_raw || position.price_missing || position.valuation_complete === false))) {
+    return stopLossPreflightOutcome("blocked_missing_pnl");
+  }
   if (position.scan_complete === false || position.scan_error) return stopLossPreflightOutcome("blocked_incomplete_scan");
   const positionTime = getObservationTime(scan, position);
   if (positionTime == null || now - positionTime < 0 || now - positionTime > maxAgeMs) {
@@ -2048,6 +2071,7 @@ async function runSafetyChecks(name, args, deployContext = {}) {
         "minFeePerTvl24h", "outOfRangeWaitMinutes",
         "minAgeBeforeYieldCheck", "pnlSanityMaxDiffPct",
         "maxVolatility", "minVolatility", "minFeeActiveTvlRatio",
+        "requireOkxRiskCheck", "blockOkxRugpull", "athFilterPct", "gmgnAthFilterPct",
         "lpAgentRelayEnabled", "solMode",
       ]);
       const changes = args.changes || {};

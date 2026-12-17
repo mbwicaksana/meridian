@@ -92,7 +92,8 @@ for (const armed of [false, true]) {
       const h = memory(tracked({ trailing_active: armed, peak_pnl_pct: armed ? 2 : 0.2 }));
       const p = observation("tick", armed ? 1.8 : 0.2, { age_minutes: age });
       const mgmt = management();
-      install(h.context, "index.js", ["evaluateStagnationExit", "getDeterministicCloseRule"]);
+      h.context._confirmedStops = new Map();
+      install(h.context, "index.js", ["evaluateStagnationExit", "getDeterministicCloseRule", "prioritizeConfirmedStop"]);
       const a = h.context.evaluateStagnationExit(h.snapshot().positions.p, p, mgmt);
       const b = h.context.updatePnlAndCheckExits("p", p, mgmt);
       assert.equal(b?.action ?? null, armed ? null : "STAGNATION");

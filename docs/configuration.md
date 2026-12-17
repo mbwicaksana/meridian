@@ -28,6 +28,24 @@ emergencyPriceDropPct equal; inspect validation before changing either. Trailing
 activation, tier drops and recovery are separate settings. In-range does not
 disable PnL-triggered SL. Shadow guard configuration is not live enforcement.
 
+### OKX Soft Mode
+
+Set these two fields in the server's `user-config.json` and restart Meridian
+through PM2 to apply them to both screening and deployment:
+
+```json
+{
+  "requireOkxRiskCheck": false,
+  "blockOkxRugpull": true
+}
+```
+
+Meridian still requests an OKX risk check. An unavailable check alone does not
+block entry. An explicit liquidity-removal or wash-trading flag rejects the
+token. Missing flags remain unknown. Other entry checks, including configured
+ATH limits, still apply. Set `requireOkxRiskCheck` to `true` to require a valid
+risk response even when no positive flag is available.
+
 ## Applying edits
 
 Hot reload is field-specific: inspect reloadUserConfig in config.js rather than

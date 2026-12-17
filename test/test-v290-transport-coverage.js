@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { createGmgnAdmission, parseGmgnCooldown } from "../gmgn-admission.js";
 import { candidateFixture, EPOCH } from "./v290-candidate-fixture.js";
 import * as entryPolicy from "../pool-entry-policy.js";
+import * as entryRisk from '../token-entry-risk.js';
 import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
 import * as indicatorEvidence from "../indicator-evidence.js";
@@ -68,6 +69,7 @@ async function fixture(t, { count = 20, hold, holdPost = false, mutate } = {}) {
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
     "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
     "../fallback-indicators.js": fallbackIndicators,

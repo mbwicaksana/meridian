@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import readline from "node:readline";
+import { snapshotLines } from './snapshot-stream.js';
 import { resolveInside } from "./security.js";
 
 /**
@@ -17,7 +17,7 @@ import { resolveInside } from "./security.js";
 
 const MAX_POINTS = 200;
 const MAX_BYTES = 64 * 1024 * 1024;
-const MAX_LINE = 256 * 1024;
+const MAX_ARCHIVE_BYTES = 384 * 1024 * 1024;
 const MAX_SPAN_MS = 36 * 60 * 60 * 1000;
 
 export interface PathPoint { at: string; pct: number; usd: number | null }
@@ -38,41 +38,26 @@ const iso = (value: unknown): number => {
   return Date.parse(value);
 };
 
-const dayBefore = (day: string) => {
-  const date = new Date(`${day}T00:00:00Z`);
-  date.setUTCDate(date.getUTCDate() - 1);
-  return date.toISOString().slice(0, 10);
-};
-
 /** One snapshot file, read line by line under a byte ceiling. */
 async function scanFile(file: string, position: string, from: number, to: number,
-  sink: PathPoint[], counters: { rejected: number; bytes: number }): Promise<boolean> {
-  const stat = fs.statSync(file);
-  if (!stat.isFile() || stat.nlink !== 1) return false;
-  const stream = fs.createReadStream(file, { encoding: "utf8",
-    fd: fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW), autoClose: true });
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  let truncated = false;
-  for await (const line of lines) {
-    counters.bytes += Buffer.byteLength(line);
-    if (counters.bytes > MAX_BYTES) { truncated = true; break; }
-    if (line.length > MAX_LINE) continue;
+  sink: PathPoint[], counters: { rejected: number; bytes: number }): Promise<void> {
+  const limit = file.endsWith('.gz') ? MAX_ARCHIVE_BYTES : MAX_BYTES;
+  for await (const line of snapshotLines(file, limit - counters.bytes)) {
+    counters.bytes += Buffer.byteLength(line) + 1;
     // A cheap pre-filter: most lines belong to other positions.
     if (!line.includes(position) || !line.includes("pnl_tick")) continue;
     let row: Record<string, unknown>;
     try { row = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
     if (row.type !== "pnl_tick" || row.position !== position) continue;
     // The agent flags feed failures itself; a -100% reading is not a real loss.
-    if (row.pnl_pct_suspicious === true) { counters.rejected++; continue; }
+    if (row.pnl_pct_suspicious === true || row.deposits_missing || row.price_missing || row.pnl_fallback) { counters.rejected++; continue; }
     const at = iso(row.source_observed_at ?? row.timestamp);
     if (!Number.isFinite(at) || at < from || at > to) continue;
-    const pct = Number(row.pnl_pct);
+    const pct = row.pnl_pct == null ? NaN : Number(row.pnl_pct);
     if (!Number.isFinite(pct)) continue;
-    const usd = Number(row.pnl_usd);
+    const usd = row.pnl_usd == null ? NaN : Number(row.pnl_usd);
     sink.push({ at: new Date(at).toISOString(), pct, usd: Number.isFinite(usd) ? usd : null });
   }
-  lines.close();
-  return truncated;
 }
 
 /** Evenly thin a series to at most `limit` points, always keeping both ends. */
@@ -96,8 +81,8 @@ export async function readTradePath(meridianRoot: string, position: string,
   }
   if (to - from > MAX_SPAN_MS) return { ...base, reason: "trade_window_too_long" };
 
-  const closeDay = new Date(to).toISOString().slice(0, 10);
-  const days = [dayBefore(closeDay), closeDay];
+  const days = [];
+  for (let day = Math.floor(from/86400000); day <= Math.floor(to/86400000); day++) days.push(new Date(day*86400000).toISOString().slice(0,10));
   const points: PathPoint[] = [];
   const counters = { rejected: 0, bytes: 0 };
   const scanned: string[] = [];
@@ -107,11 +92,14 @@ export async function readTradePath(meridianRoot: string, position: string,
     let file: string;
     try { file = resolveInside(meridianRoot, `logs/snapshots-${day}.jsonl`); }
     catch { continue; }
+    if (!fs.existsSync(file)) file += '.gz';
     if (!fs.existsSync(file)) continue;
     try {
-      if (await scanFile(file, position, from, to, points, counters)) truncated = true;
-      scanned.push(`snapshots-${day}.jsonl`);
-    } catch { /* An unreadable day must not fail the whole request. */ }
+      scanned.push(`snapshots-${day}.jsonl${file.endsWith('.gz') ? '.gz' : ''}`);
+      await scanFile(file, position, from, to, points, counters);
+    } catch (error) {
+      if (error instanceof RangeError || points.length) truncated = true;
+    }
     if (truncated) break;
   }
 

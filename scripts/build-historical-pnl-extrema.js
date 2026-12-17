@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import readline from "readline";
+import { snapshotNames, snapshotStream } from './snapshot-logs.js';
 import { fileURLToPath } from "url";
 import { atomicWriteJson } from "../utils/atomic-write.js";
 
@@ -35,12 +36,11 @@ for (const trade of ledger.performance) {
   extrema.source = "close_reason";
 }
 
-const snapshotFiles = fs.readdirSync(logsPath)
-  .filter((name) => /^snapshots-\d{4}-\d{2}-\d{2}\.jsonl$/.test(name))
+const snapshotFiles = snapshotNames(logsPath)
   .sort();
 
 for (const name of snapshotFiles) {
-  const input = readline.createInterface({ input: fs.createReadStream(path.join(logsPath, name)), crlfDelay: Infinity });
+  const input = readline.createInterface({ input: snapshotStream(path.join(logsPath, name)), crlfDelay: Infinity });
   for await (const line of input) {
     if (!line) continue;
     let observation;

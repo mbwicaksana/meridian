@@ -1,5 +1,6 @@
 import { open, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { snapshotLines } from './snapshot-stream.js';
 
 export interface Tick {
   position:string; timestamp:string; source_observed_at:string; active_bin:number; lower_bin:number;
@@ -51,7 +52,26 @@ export function flipShadow(root:string){
   const days=new Map<string,{ino:number;offset:number;ticks:Tick[]}>();
   let queue=Promise.resolve();
   async function scan(day:string){
-    const file=await open(path.join(root,'logs',`snapshots-${day}.jsonl`),'r');
+    const name=path.join(root,'logs',`snapshots-${day}.jsonl`);
+    const file=await open(name,'r').catch(error=>{ if(error.code==='ENOENT') return null; throw error; });
+    if (!file) {
+      const cached=days.get(day);
+      if(cached?.ino===-1)return cached.ticks;
+      const ticks:Tick[]=[];
+      for await(const line of snapshotLines(name+'.gz',512*1024*1024)){
+        if(!line.includes('"pnl_tick"'))continue;
+        try {
+          const row=JSON.parse(line);
+          if(row.type==='pnl_tick'&&!row.pnl_fallback&&!row.price_missing&&!row.deposits_missing){
+            const {position,timestamp,source_observed_at,active_bin,lower_bin,upper_bin,bin_step,token_amount,pnl_pct,pnl_pct_suspicious}=row;
+            ticks.push({position,timestamp,source_observed_at,active_bin,lower_bin,upper_bin,bin_step,token_amount,pnl_pct,pnl_pct_suspicious});
+          }
+        }catch { /* Ignore malformed complete lines. */ }
+      }
+      days.set(day,{ino:-1,offset:0,ticks});
+      if(days.size>8)days.delete(days.keys().next().value!);
+      return ticks;
+    }
     try {
       const {ino,size}=await file.stat();
       let cache=days.get(day);
@@ -67,8 +87,8 @@ export function flipShadow(root:string){
         for(const line of buffer.toString('utf8',0,end).split('\n')){
           if(!line.includes('"pnl_tick"'))continue;
           try {
-            const {type,position,timestamp,source_observed_at,active_bin,lower_bin,upper_bin,bin_step,token_amount,pnl_pct,pnl_pct_suspicious}=JSON.parse(line);
-            if(type==='pnl_tick')cache.ticks.push({position,timestamp,source_observed_at,active_bin,lower_bin,upper_bin,bin_step,token_amount,pnl_pct,pnl_pct_suspicious});
+            const {type,position,timestamp,source_observed_at,active_bin,lower_bin,upper_bin,bin_step,token_amount,pnl_pct,pnl_pct_suspicious,pnl_fallback,price_missing,deposits_missing}=JSON.parse(line);
+            if(type==='pnl_tick'&&!pnl_fallback&&!price_missing&&!deposits_missing)cache.ticks.push({position,timestamp,source_observed_at,active_bin,lower_bin,upper_bin,bin_step,token_amount,pnl_pct,pnl_pct_suspicious});
           } catch { /* Ignore malformed complete lines; partial tails remain unread. */ }
         }
         cache.offset+=end+1;

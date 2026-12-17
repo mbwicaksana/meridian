@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { buildFilterSnapshot } from '../filter-snapshot.js';
 
 import {
   completeExposureMigration,
@@ -86,8 +87,9 @@ function reserve(ledgerPath, wallet = "wallet-a", overrides = {}) {
   });
 }
 
-function journal(ledgerPath) {
+function journal(ledgerPath, filterSnapshot = null) {
   journalSignedTransaction({
+    filterSnapshot,
     wallet: "wallet-a",
     baseMint: "mint-a",
     attemptId: "attempt-a",
@@ -169,7 +171,10 @@ test("runtime reconciliation repairs an auto-tracked landed ambiguous deploy and
     adjustedAmountSol: 7.35,
     submittedLamports: 7_350_000_000,
   });
-  journal(f.ledgerPath);
+  const filter = buildFilterSnapshot({candidate:{pool:'pool-a',base:{mint:'mint-a'},mcap:348000,price_vs_ath_pct:81.23},
+    screeningConfig:{},gmgnConfig:{},capturedAt:'2026-08-08T00:00:01.000Z'});
+  assert.throws(() => journal(f.ledgerPath, {...filter,base_mint:'different'}));
+  journal(f.ledgerPath,filter);
   recordSendObservation({
     wallet: "wallet-a", baseMint: "mint-a", attemptId: "attempt-a", signature: "signature-a",
     outcome: "accepted", observedAt: "2026-08-08T00:00:03.000Z", ledgerPath: f.ledgerPath,
@@ -205,6 +210,8 @@ test("runtime reconciliation repairs an auto-tracked landed ambiguous deploy and
   assert.equal(tracked.base_mint, "mint-a");
   assert.equal(tracked.amount_sol, 7.35);
   assert.equal(tracked.exposure_attempt_id, "attempt-a");
+  assert.equal(tracked.filter_snapshot.observed.price_as_pct_of_ath,81.23);
+  assert.equal(tracked.signal_snapshot.mcap,348000);
 });
 
 test("reconciliation projects absent tracked state and persists fallback provenance", async t => {
@@ -342,7 +349,7 @@ test("restart releases definitively absent expired attempts and preserves uncert
     getSignatureStatuses: async () => ({ value: [null] }),
     inspectExpectedPosition: async () => ({ state: "absent" }),
   };
-  const released = await reconcileExposureAdmission({ ...common, ledgerPath: expired.ledgerPath, getBlockHeight: async () => 101 });
+  const released = await reconcileExposureAdmission({ ...common, ledgerPath: expired.ledgerPath, getBlockHeight: async () => 101, getTransaction: async () => null });
   const preserved = await reconcileExposureAdmission({ ...common, ledgerPath: uncertain.ledgerPath, getBlockHeight: async () => 100 });
   assert.equal(released.outcomes[0].outcome, "released_confirmed_absent");
   assert.equal(attempt(expired.ledgerPath).status, "failed_confirmed_absent");

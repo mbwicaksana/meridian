@@ -557,6 +557,14 @@ async function contextRead(operation, context) {
   }
 }
 
+export function gmgnPriceEvidence(info, mint) {
+  if (!mint || info?.address !== mint || (info.chain != null && info.chain !== 'sol')) return null;
+  const price = requiredNum(info.price?.price ?? info.price);
+  const ath = requiredNum(info.ath_price);
+  const pct = price > 0 && ath > 0 ? price / ath * 100 : null;
+  return { price, ath, priceVsAthPct: Number.isFinite(pct) && pct > 0 ? pct : null };
+}
+
 export async function fetchFreshGmgnTokenAgeEvidence(expectedBaseMint, options = {}) {
   const payload = await gmgnFetch("/v1/token/info", { ...options,
     minRequestedAt: options.minRequestedAt ?? (options.transport?.now || Date.now)(),
@@ -564,13 +572,14 @@ export async function fetchFreshGmgnTokenAgeEvidence(expectedBaseMint, options =
   const { requestedAt, receivedAt, cooldown_epoch:cooldownEpoch } = getGmgnObservation(payload);
   const info = (payload && typeof payload === "object" && payload.data?.data) || payload?.data || payload;
   const responseMint = typeof info?.address === "string" ? info.address.trim() : null;
-  const price = requiredNum(info?.price?.price ?? info?.price);
+  const { price, priceVsAthPct } = gmgnPriceEvidence(info, expectedBaseMint) ?? {};
   const supply = requiredNum(info?.circulating_supply);
   return Object.freeze({
     requestedAt,
     receivedAt,
     responseMint,
     cooldownEpoch,
+    priceVsAthPct: priceVsAthPct ?? null,
     volume5m: requiredNum(info?.price?.volume_5m),
     marketCap: price > 0 && supply > 0 ? price * supply : null,
     identityMismatch: responseMint != null && responseMint !== expectedBaseMint,
@@ -809,7 +818,7 @@ function analyzeSecurity(security = {}) {
   return { passed: reasons.length === 0, reasons };
 }
 
-function analyzeTokenInfo(info = {}) {
+function analyzeTokenInfo(info = {}, mint) {
   const g = config.gmgn;
   const stat = info.stat || {};
   const tags = info.wallet_tags_stat || {};
@@ -829,10 +838,11 @@ function analyzeTokenInfo(info = {}) {
   const smartWallets = num(tags.smart_wallets);
   const kolWallets = num(tags.renowned_wallets);
   const tradeFeeSol = num(info.trade_fee);
-  const price = num(info.price);
-  const athPrice = num(info.ath_price);
-  const priceVsAthPct = athPrice > 0 && price > 0 ? (price / athPrice) * 100 : null;
+  const prices = gmgnPriceEvidence(info, mint);
+  if (!prices) reasons.push('token info identity mismatch');
+  const priceVsAthPct = prices?.priceVsAthPct ?? null;
   const athFilter = g.athFilterPct;
+  if (athFilter != null && priceVsAthPct == null) reasons.push('ATH evidence unavailable');
   if (athFilter != null && priceVsAthPct != null) {
     const threshold = 100 + Number(athFilter);
     if (priceVsAthPct > threshold) reasons.push(`price ${fmtNum(priceVsAthPct)}% of ATH > max ${fmtNum(threshold)}%`);
@@ -1123,9 +1133,9 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
     organic_source: organicResult.source,
     // Stage 1 GMGN rank: token-level metrics
     holders: num(token.holder_count || info.holder_count),
-    mcap: round(num(token.market_cap || (num(info.price) * num(info.circulating_supply)))),
+    mcap: round(num(token.market_cap || (num(info.price?.price ?? info.price) * num(info.circulating_supply)))),
     dev: info.dev?.creator_address || null,
-    price: num(info.price || token.price),
+    price: num(info.price?.price ?? info.price ?? token.price),
     price_change_pct: num(token.price_change_percent5m ?? token.price_change_percent),
     volume: num(token.volume ?? 0),
     swap_count: token.swaps ?? null,
@@ -1167,7 +1177,7 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
     gmgn_smart_accumulating: holdersAnalysis.smartAccumulating,
     gmgn_smart_exiting: holdersAnalysis.smartExiting,
     gmgn_mostly_exited: holdersAnalysis.mostlyExited,
-    price_vs_ath_pct: infoAnalysis?.priceVsAthPct != null ? Number(infoAnalysis.priceVsAthPct.toFixed(2)) : null,
+    price_vs_ath_pct: infoAnalysis?.priceVsAthPct ?? null,
     ath: info.ath_price || null,
     launchpad: token.launchpad_platform || info.launchpad_platform || info.launchpad || null,
     indicators: indicatorSignal ?? null,
@@ -1363,7 +1373,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
       if (cached && cached.scope === cacheScope && cached.epoch === epoch && Date.now() - cached.at < TOKEN_INFO_CACHE_MS &&
           (context.minRequestedAt == null || cached.requestedAt >= context.minRequestedAt)) {
         const { info } = cached;
-        const infoCheck = analyzeTokenInfo(info);
+        const infoCheck = analyzeTokenInfo(info, mint);
         if (!infoCheck.passed) {
           addFiltered(filtered, 2, token.symbol || mint, infoCheck.reasons.join(", "), mint);
           continue;
@@ -1379,7 +1389,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
         addFiltered(filtered, 2, token.symbol || mint, "Stage2: invalid token info response", mint);
         continue;
       }
-      const infoCheck = analyzeTokenInfo(info);
+      const infoCheck = analyzeTokenInfo(info, mint);
       // Cache the result (both pass and fail — avoids re-fetching failed tokens too)
       if (_tokenInfoCache.size >= 200) {
         // Evict oldest entry to prevent unbounded growth

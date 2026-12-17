@@ -54,6 +54,8 @@ const authoritative = buildCloseSettlementTelemetry({
   closedApiSupplied: true,
 });
 assert.deepEqual(authoritative, {
+  trigger_pnl_sol: null,
+  trigger_pnl_currency: null,
   trigger_pnl_pct: -12.5,
   trigger_pnl_usd: -25,
   trigger_id: "trigger-1",

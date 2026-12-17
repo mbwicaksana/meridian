@@ -6,7 +6,7 @@ import path from 'node:path';
 import BN from 'bn.js';
 import bs58 from 'bs58';
 import {
-  ComputeBudgetInstruction, ComputeBudgetProgram, Connection, Keypair, SYSVAR_CLOCK_PUBKEY,
+  ComputeBudgetInstruction, ComputeBudgetProgram, Connection, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY,
   TransactionMessage, VersionedTransaction,
 } from '@solana/web3.js';
 import {AccountLayout, MintLayout, NATIVE_MINT, TOKEN_PROGRAM_ID} from '@solana/spl-token';
@@ -16,6 +16,7 @@ import {
 } from '@meteora-ag/dlmm';
 import {openJournal} from '../tools/flip-audit.js';
 import {prepareFlip, reconcileFlips, runFlip} from '../tools/flip-live.js';
+import {canCloseAtomically, sendFreshCloseTransaction} from '../close-transaction.js';
 
 // Real SDK account decoding, bid/ask math, instruction encoding and signing. No network or live keys.
 const program = createProgram(new Connection('http://127.0.0.1:8899'));
@@ -101,6 +102,55 @@ function fixture(ctx, amount = '30605690970') {
     current: () => guards.live, canSubmit: () => guards.closeFree};
   return {options, store, rpc, sends, simulations, blocks, setBin, setX, accounts, guards};
 }
+
+test('SDK one-chunk withdrawal includes the claim and an exact close, with only one rebroadcast identity', async ctx => {
+  const {options:{p,wallet},rpc} = fixture(ctx);
+  const sdk = await import('@meteora-ag/dlmm');
+  const pool = await sdk.default.create(rpc,new PublicKey(p.pool));
+  const position = new PublicKey(p.position), owner = wallet.publicKey;
+  rpc.getLatestBlockhash = async () => ({blockhash:key().toString(),lastValidBlockHeight:200});
+  const {positionData:data} = await pool.getPosition(position);
+  const plan = await pool.removeLiquidity({user:owner,position,fromBinId:data.lowerBinId,toBinId:data.upperBinId,
+    bps:new BN(10000),shouldClaimAndClose:true});
+  assert.equal(plan.length,1);
+  assert.equal(canCloseAtomically(plan,pool,position,owner,data),true);
+  assert.equal(canCloseAtomically(plan,pool,key(),owner,data),false);
+  assert.equal(canCloseAtomically([...plan,...plan],pool,position,owner,data),false);
+  const sent = [];
+  let statuses = 0, reads = 0;
+  rpc.getLatestBlockhash = async opts => {
+    assert.equal(opts.minContextSlot,100);reads++;
+    return {blockhash:key().toString(),lastValidBlockHeight:200};
+  };
+  rpc.sendRawTransaction = async (raw,opts) => {
+    assert.equal(opts.skipPreflight,false);assert.equal(opts.minContextSlot,100);
+    sent.push(Buffer.from(raw));
+    if(sent.length===1)throw Error('response lost');
+    if(sent.length===2)throw Error('Transaction simulation failed: Blockhash not found');
+    return bs58.encode(raw.subarray(1,65));
+  };
+  rpc.getSignatureStatuses = async () => ({value:[++statuses<3?null:{confirmationStatus:'confirmed',err:null}]});
+  const sig = await sendFreshCloseTransaction(rpc,plan[0],wallet,undefined,{minContextSlot:100,sleep:async()=>{}});
+  assert.equal(reads,1);assert.equal(sent.length,3);assert.equal(sig,bs58.encode(sent[0].subarray(1,65)));
+  assert.ok(sent.every(buf=>buf.equals(sent[0])));
+  assert.equal(ComputeBudgetInstruction.decodeSetComputeUnitPrice(plan[0].instructions[0]).microLamports,100000n);
+});
+
+test('the SDK CU probe creates both ATAs before estimating rebalance, and the final transaction is simulated independently', async ctx => {
+  const {options:{p,t},rpc} = fixture(ctx);
+  const simulate = rpc.simulateTransaction, calls=[];
+  rpc.simulateTransaction = async (tx,opts) => {
+    calls.push({probe:!!opts.replaceRecentBlockhash,ix:TransactionMessage.decompile(tx.message).instructions});
+    return simulate(tx,opts);
+  };
+  await prepareFlip(rpc,p,t.active_bin);
+  assert.deepEqual(calls.map(c=>c.probe),[true,false]);
+  for(const call of calls) {
+    assert.equal(call.ix.filter(i=>i.programId.toString().startsWith('AToken')).length,2);
+    assert.equal(program.coder.instruction.decode(call.ix.at(-1).data).name,'rebalanceLiquidity');
+  }
+  assert.ok(ComputeBudgetInstruction.decodeSetComputeUnitLimit(calls[1].ix[1]).units<1400000);
+});
 
 test('dust above one ppm is fitted without touching the slope, range or wallet deposit limits', async ctx => {
   const {options: {p, t}, rpc} = fixture(ctx);

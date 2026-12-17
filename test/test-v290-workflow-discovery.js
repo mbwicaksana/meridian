@@ -4,6 +4,7 @@ import vm from "node:vm";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import * as entryPolicy from "../pool-entry-policy.js";
+import * as entryRisk from '../token-entry-risk.js';
 import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
 import * as volumes from '../volume-shadow.js';
@@ -26,6 +27,7 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
   const mocks = {
     "../config.js": { config },
     "../pool-entry-policy.js": entryPolicy,
+    '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../entry-tightening.js": entryChecks,
     "../organic-score.js": organicScore,

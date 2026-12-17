@@ -3,6 +3,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { log } from "./logger.js";
 import { getPerformanceSummary } from "./lessons.js";
+import { escapeHtml } from './telegram.js';
 
 const STATE_FILE = "./state.json";
 const MODULE_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
@@ -22,11 +23,20 @@ export async function generateBriefing() {
 
   // 2. Performance Activity (from performance log)
   const perfLast24h = (lessonsData.performance || []).filter(p => new Date(p.recorded_at) > last24h);
-  const totalPnLUsd = perfLast24h.reduce((sum, p) => sum + (p.pnl_usd || 0), 0);
+  const totalPnLUsd = perfLast24h.reduce((sum, p) => sum + (p.settled_pnl_usd ?? p.pnl_usd ?? 0), 0);
   const totalFeesUsd = perfLast24h.reduce((sum, p) => sum + (p.fees_earned_usd || 0), 0);
 
   // 3. Lessons Learned
   const lessonsLast24h = (lessonsData.lessons || []).filter(l => new Date(l.created_at) > last24h);
+  const rules = [];
+  let remaining = 3200;
+  for (const lesson of lessonsLast24h) {
+    const line = `• ${escapeHtml(lesson.rule)}`;
+    if (line.length + 1 > remaining) break;
+    rules.push(line);
+    remaining -= line.length + 1;
+  }
+  if (rules.length < lessonsLast24h.length) rules.push(`… ${lessonsLast24h.length - rules.length} more lessons`);
 
   // 4. Current State
   const openPositions = allPositions.filter(p => !p.closed);
@@ -44,12 +54,12 @@ export async function generateBriefing() {
     `💰 Net PnL: ${totalPnLUsd >= 0 ? "+" : ""}$${totalPnLUsd.toFixed(2)}`,
     `💎 Fees Earned: $${totalFeesUsd.toFixed(2)}`,
     perfLast24h.length > 0
-      ? `📈 Win Rate (24h): ${Math.round((perfLast24h.filter(p => p.pnl_usd > 0).length / perfLast24h.length) * 100)}%`
+      ? `📈 Win Rate (24h): ${Math.round((perfLast24h.filter(p => (p.settled_pnl_usd ?? p.pnl_usd) > 0).length / perfLast24h.length) * 100)}%`
       : "📈 Win Rate (24h): N/A",
     "",
     `<b>Lessons Learned:</b>`,
     lessonsLast24h.length > 0
-      ? lessonsLast24h.map(l => `• ${l.rule}`).join("\n")
+      ? rules.join("\n")
       : "• No new lessons recorded overnight.",
     "",
     `<b>Current Portfolio:</b>`,

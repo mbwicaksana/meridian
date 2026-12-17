@@ -13,7 +13,7 @@ import { normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js
 import path from "path";
 import { fileURLToPath } from "url";
 import { log } from "./logger.js";
-import { cloneFilterSnapshot } from "./filter-snapshot.js";
+import { cloneFilterSnapshot, signalSnapshotFromFilter } from "./filter-snapshot.js";
 import { findExposureAttemptByPosition } from "./base-mint-exposures.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -725,6 +725,13 @@ export function projectReconciledTrackedPosition(position, values = {}) {
   if (position == null || String(position).trim() === "") return { success: false, reason: "invalid_position" };
   const state = load();
   const created = !state.positions[position];
+  const existing = state.positions[position];
+  const snapshot = cloneFilterSnapshot(values.filter_snapshot);
+  if (existing && (existing.closed || ['owner_wallet','pool','base_mint','exposure_attempt_id'].some(k =>
+      existing[k] != null && values[k] != null && existing[k] !== values[k]))) return { success: false, reason: 'projection_identity_conflict' };
+  if (values.filter_snapshot && (!snapshot || !values.exposure_attempt_id || snapshot.pool !== values.pool || snapshot.base_mint !== values.base_mint)) {
+    return { success: false, reason: 'projection_filter_conflict' };
+  }
   if (created) {
     state.positions[position] = {
       position,
@@ -746,8 +753,17 @@ export function projectReconciledTrackedPosition(position, values = {}) {
       ...STOP_LOSS_CONFIRMATION_DEFAULTS,
       ...FAR_BELOW_STATE_DEFAULTS,
     };
-    save(state);
   }
+  if (snapshot && !state.positions[position].filter_snapshot) {
+    const target = state.positions[position];
+    target.filter_snapshot = snapshot;
+    target.signal_snapshot ??= signalSnapshotFromFilter(snapshot);
+    target.bin_step ??= snapshot.observed.bin_step;
+    target.organic_score ??= snapshot.observed.organic_score;
+    target.volatility ??= snapshot.observed.volatility;
+    target.fee_tvl_ratio ??= snapshot.observed.fee_active_tvl_ratio;
+    save(state);
+  } else if (created) save(state);
   repairTrackedDeployMetadata(position, {
     ...values,
   });
@@ -1178,7 +1194,7 @@ function clearPendingTrailing(pos) {
  */
 export function confirmPeakV215(position_address, observation, pnlConfig, mgmtConfig) {
   const candidatePnlPct = Number(observation?.pnl_pct);
-  const candidatePnlUsd = Number(observation?.pnl_true_usd ?? observation?.pnl_usd);
+  const candidatePnlUsd = Number(observation?.pnl_true_usd ?? (observation?.pnl_currency === 'SOL' ? NaN : observation?.pnl_usd));
   if (!Number.isFinite(candidatePnlPct)) {
     return { confirmed: false, blocked: false, reason: "invalid_candidate" };
   }
@@ -1984,7 +2000,7 @@ export function updateLowestPnlObservation(position_address, positionData) {
   if (nextLowest === pos.lowest_pnl_pct) return false;
 
   pos.lowest_pnl_pct = nextLowest;
-  const pnlUsdRaw = positionData?.pnl_true_usd ?? positionData?.pnl_usd;
+  const pnlUsdRaw = positionData?.pnl_true_usd ?? (positionData?.pnl_currency === 'SOL' ? null : positionData?.pnl_usd);
   if (pnlUsdRaw != null && Number.isFinite(Number(pnlUsdRaw))) pos.lowest_pnl_usd = Number(pnlUsdRaw);
   save(state);
   return true;

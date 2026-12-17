@@ -11,7 +11,8 @@ import { TradeReadModel, WIB_OFFSET_MINUTES, WIB_LABEL } from "../src/read-model
  * interesting cases are the two sides of local midnight, which both sit on the
  * previous UTC date.
  */
-function fixture(trades: Array<{ position: string; recorded_at: string; pnl_usd?: number; pnl_pct?: number; pair?: string }>) {
+function fixture(trades: Array<{ position: string; recorded_at: string; pnl_usd?: number; pnl_pct?: number; pair?: string;
+  settled_pnl_usd?: number; settlement_source?: string; settlement_status?: string }>) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "calendar-wib-"));
   fs.mkdirSync(path.join(root, "trade-history/records"), { recursive: true });
   const rows = trades.map((trade) => ({
@@ -26,6 +27,23 @@ function fixture(trades: Array<{ position: string; recorded_at: string; pnl_usd?
   }
   return { root, model: new TradeReadModel(root, path.join(root, "read.sqlite")) };
 }
+
+test('cumulative series, month and day use unrounded authoritative settlements on the WIB day', () => {
+  const fields = { settlement_status: 'authoritative', settlement_source: 'meteora_closed_api', pnl_usd: 0 };
+  const { root, model } = fixture([
+    { ...fields, position: 'X'.repeat(32), recorded_at: '2026-09-30T17:00:00Z', settled_pnl_usd: 0.004521 },
+    { ...fields, position: 'Y'.repeat(32), recorded_at: '2026-10-01T00:30:00Z', settled_pnl_usd: 0.004521 },
+  ]);
+  try {
+    const report = model.performance();
+    assert.equal(report.series.length, 1);
+    assert.equal(report.series[0].date, '2026-10-01');
+    assert.equal(report.series[0].cumulative_pnl_usd, 0.009042);
+    assert.equal(report.wins, 2);
+    assert.equal(model.calendar('2026-10').totals.pnl_usd, report.net_pnl_usd);
+    assert.equal(model.calendarDay('2026-10-01').summary.pnl_usd, report.net_pnl_usd);
+  } finally { model.close(); fs.rmSync(root, {recursive:true,force:true}); }
+});
 
 test("a close at 23:59 WIB and one at 00:15 WIB land on their own local days", () => {
   // 2026-09-05T16:59Z is 2026-09-05 23:59 WIB.

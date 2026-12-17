@@ -313,6 +313,8 @@ export async function swapToken({
     };
   }
 
+  let executionStarted = false;
+  let signedSignature = null;
   try {
     log("swap", `${exactRawAmount ? `${exactRawAmount} raw units` : amount} of ${input_mint} → ${output_mint}`);
     const wallet = getWallet();
@@ -347,6 +349,7 @@ export async function swapToken({
     const jupiterApiKey = getJupiterApiKey();
 
     const orderRes = await fetch(orderUrl, {
+      signal: AbortSignal.timeout(10_000),
       headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
     });
     if (!orderRes.ok) {
@@ -365,9 +368,12 @@ export async function swapToken({
     const tx = VersionedTransaction.deserialize(Buffer.from(unsignedTx, "base64"));
     tx.sign([wallet]);
     const signedTx = Buffer.from(tx.serialize()).toString("base64");
+    if (tx.signatures[0]?.some(byte => byte !== 0)) signedSignature = bs58.encode(tx.signatures[0]);
 
     // ─── Execute ───────────────────────────────────────────────
+    executionStarted = true;
     const execRes = await fetch(`${JUPITER_SWAP_V2_API}/execute`, {
+      signal: AbortSignal.timeout(20_000),
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -380,8 +386,8 @@ export async function swapToken({
     }
 
     const result = await execRes.json();
-    if (result.status === "Failed") {
-      throw new Error(`Swap failed on-chain: code=${result.code}`);
+    if (result.status !== 'Success' || !result.signature || (signedSignature && result.signature !== signedSignature)) {
+      throw new Error(`Swap execution not confirmed: code=${result.code ?? 'unknown'}`);
     }
 
     log("swap", `SUCCESS tx: ${result.signature}`);
@@ -406,6 +412,17 @@ export async function swapToken({
     };
   } catch (error) {
     log("swap_error", error.message);
+    if (executionStarted) {
+      if (signedSignature) {
+        const observed = await getConnection().getSignatureStatuses([signedSignature], {searchTransactionHistory:true}).catch(() => null);
+        const status = observed?.value?.[0];
+        if (status?.confirmationStatus === 'finalized') {
+          if (status.err === null) return { success:true, tx:signedSignature, input_mint, output_mint, reconciled:true };
+          if (status.err) return { success:false, error:'Swap finalized with error' };
+        }
+      }
+      return { success:false, ambiguous:true, signature:signedSignature, error:'Swap confirmation pending; resubmission blocked' };
+    }
     return { success: false, error: error.message };
   }
 }

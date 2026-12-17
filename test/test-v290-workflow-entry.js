@@ -12,6 +12,7 @@ import { formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred } from ".
 import { normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence } from "../deploy-sizing.js";
 import { evaluateStopLossClosePreflight } from "../tools/executor.js";
 import * as entryPolicy from "../pool-entry-policy.js";
+import * as entryRisk from '../token-entry-risk.js';
 import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
 import * as indicatorEvidence from "../indicator-evidence.js";
@@ -52,6 +53,7 @@ function ageFixture(fetchImpl, source = "gmgn", detail = null, gmgnFetch = () =>
   const config = { screening: { source, timeframe: "5m" } };
   const resolve = vm.runInNewContext(dlmmSource.slice(start, end).replace("export ", "") + "\nresolveFreshTokenAgeEvidence", {
     config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy, ...volumes,
+    AbortSignal, ...entryRisk, getRiskFlags: async(_mint,_chain,options)=>{assert.ok(options.fresh);return config.mockRisk;},
     normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence, gmgnFetch,
     fetchFreshGmgnTokenAgeEvidence: async (baseMint, value) => { options = value; return fetchImpl(baseMint, value); },
     getPoolDetail: async ({timeframe}) => {
@@ -65,6 +67,21 @@ function ageFixture(fetchImpl, source = "gmgn", detail = null, gmgnFetch = () =>
   return { run: () => resolve({ poolAddress: "pool", baseMint: mint, meteoraEvidence: evidence, meteoraTokenMint: mint }), options: () => options,
     resolve, config };
 }
+
+test('fresh pre-sign enforces risk even with all volume and pool guards disabled',async()=>{
+  let ratio = 85;
+  const f = ageFixture(async()=>({responseMint:mint,receivedAt:new Date().toISOString(),priceVsAthPct:ratio,
+    evidence:normalizeMeteoraTokenAgeEvidence({token_x:{address:mint,created_at:now-24*3600000}},
+      {expectedBaseMint:mint,requestedAt:new Date().toISOString(),receivedAt:new Date().toISOString()})}));
+  Object.assign(f.config.screening,{requireOkxRiskCheck:true,blockOkxRugpull:true,athFilterPct:-15});
+  assert.equal((await f.run()).block_code,'okx_unavailable');
+  f.config.mockRisk={risk_checked:true,is_rugpull:true};
+  assert.equal((await f.run()).block_code,'okx_rugpull');
+  f.config.mockRisk={risk_checked:true,is_wash:false,is_rugpull:false};
+  assert.equal((await f.run()).entryRisk.ratio,85);
+  ratio=85.0001;assert.equal((await f.run()).block_code,'ath_exceeded');
+  ratio=null;assert.equal((await f.run()).block_code,'ath_unavailable');
+});
 
 test('live pre-sign uses fresh GMGN info and exact 30m volume, defers missing or stale data', async () => {
   const detail={pool_address:'pool',token_x:{address:mint,created_at:Date.now()-20*3600000},volume:300,fee_active_tvl_ratio:1};
@@ -268,7 +285,7 @@ test("opportunity fallback stays outside entry; independent SL remains ungated",
   assert.doesNotMatch(block, /catch\(\(\) => null\)/);
   const management = indexSource.slice(indexSource.indexOf("export async function runManagementCycle"), indexSource.indexOf("const OPPORTUNITY_RESULT_VALUES"));
   assert.doesNotMatch(management, /assertGmgnAvailable|await runScreeningCycle/);
-  assert.match(indexSource, /if \(_managementBusy \|\| _pnlPollBusy\) return;/);
+  assert.match(indexSource, /if \(_pnlPollBusy \|\| shutdownStarted \|\| generation !== _cronGeneration\) return;/);
 });
 
 test("completion contract: expired exact generation gets one full unlocked refresh, original fallbacks survive", async () => {
@@ -365,6 +382,7 @@ async function realWorkflow(t, count, delay = 2500) {
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
     "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
     "../fallback-indicators.js": fallbackIndicators,

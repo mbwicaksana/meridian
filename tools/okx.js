@@ -8,6 +8,8 @@ import { config } from "../config.js";
 
 const BASE = "https://web3.okx.com";
 const CHAIN_SOLANA = "501";
+const endpointRetryAt = new Map();
+const DISABLED_RECHECK_MS = 6 * 60 * 60_000;
 const PUBLIC_HEADERS = { "Ok-Access-Client-type": "agent-cli" };
 const OKX_API_KEY = process.env.OKX_API_KEY || process.env.OK_ACCESS_KEY || "";
 const OKX_SECRET_KEY = process.env.OKX_SECRET_KEY || process.env.OK_ACCESS_SECRET || "";
@@ -39,6 +41,8 @@ function buildAuthHeaders(method, path, body = "") {
 
 async function okxRequest(method, path, body = null, { signal } = {}) {
   signal?.throwIfAborted();
+  const endpoint = path.split('?')[0];
+  if (endpointRetryAt.get(endpoint) > Date.now()) return null;
   const bodyText = body == null ? "" : JSON.stringify(body);
   const headers = hasAuth()
     ? { ...buildAuthHeaders(method, path, bodyText), ...(body != null ? { "Content-Type": "application/json" } : {}) }
@@ -51,6 +55,7 @@ async function okxRequest(method, path, body = null, { signal } = {}) {
     ...(body != null ? { body: bodyText } : {}),
   });
   if (!res.ok) {
+    if ([402,410].includes(res.status)) endpointRetryAt.set(endpoint, Date.now() + DISABLED_RECHECK_MS);
     // Error headers do not settle the body. Keep workflow occupancy until it does.
     if (res.body) {
       try { await res.body.cancel(); } catch {
@@ -95,7 +100,7 @@ function agentMeridianHeaders() {
 async function fetchServerOkxEnrichment(tokenAddress, chainIndex = CHAIN_SOLANA, { signal } = {}) {
   signal?.throwIfAborted();
   const baseUrl = agentMeridianBaseUrl();
-  if (!baseUrl) return null;
+  if (!baseUrl || endpointRetryAt.get(baseUrl) > Date.now()) return null;
 
   // Four reads within one workflow share a signal; another caller cannot cancel it.
   if (signal && !cancellableServerCaches.has(signal)) cancellableServerCaches.set(signal, new Map());
@@ -115,6 +120,7 @@ async function fetchServerOkxEnrichment(tokenAddress, chainIndex = CHAIN_SOLANA,
   const promise = fetch(url, { headers: agentMeridianHeaders(),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000) })
     .then(async (res) => {
+      if ([402,410].includes(res.status)) endpointRetryAt.set(baseUrl, Date.now() + DISABLED_RECHECK_MS);
       const text = await res.text();
       signal?.throwIfAborted();
       const payload = text ? JSON.parse(text) : null;
@@ -144,10 +150,6 @@ async function getServerOkxEnrichmentOrNull(tokenAddress, chainIndex = CHAIN_SOL
   }
 }
 
-function isAffirmative(label) {
-  return typeof label === "string" && label.trim().toLowerCase() === "yes";
-}
-
 function collectRiskEntries(section) {
   if (!section || typeof section !== "object") return [];
   return [
@@ -157,18 +159,27 @@ function collectRiskEntries(section) {
   ];
 }
 
-/**
- * Token risk flags from OKX's nested risk check endpoint.
- * Rugpull is informational only; wash trading is used as a hard filter upstream.
- */
+// The Solana response often omits these two checks. Absence is not a 'No'.
 export async function getRiskFlags(tokenAddress, chainId = CHAIN_SOLANA, options = {}) {
-  const serverPayload = await getServerOkxEnrichmentOrNull(tokenAddress, chainId, options);
-  if (serverPayload?.risk) return serverPayload.risk;
-
+  if (!options.fresh) {
+    const server = await getServerOkxEnrichmentOrNull(tokenAddress, chainId, options);
+    if (server?.risk && (server.tokenContractAddress == null || server.tokenContractAddress === tokenAddress)) {
+      const { is_rugpull, is_wash, risk_level } = server.risk;
+      const complete = typeof is_rugpull === 'boolean' && typeof is_wash === 'boolean';
+      return { is_rugpull: typeof is_rugpull === 'boolean' ? is_rugpull : null,
+        is_wash: typeof is_wash === 'boolean' ? is_wash : null, risk_level: Number.isInteger(risk_level) ? risk_level : null,
+        risk_checked: complete && Number.isInteger(risk_level), risk_coverage: complete ? 'complete' : 'partial', source: 'okx-relay' };
+    }
+  }
   const ts = Date.now();
-  const path = `/priapi/v1/dx/market/v2/risk/new/check?chainId=${chainId}&tokenContractAddress=${tokenAddress}&t=${ts}`;
+  const path = `/priapi/v1/dx/market/v2/risk/new/check?chainId=${chainId}&tokenContractAddress=${encodeURIComponent(tokenAddress)}&t=${ts}`;
   const data = await okxGet(path, options);
+  return parseRiskFlags(data, tokenAddress, chainId);
+}
 
+export function parseRiskFlags(data, tokenAddress, chainId = CHAIN_SOLANA) {
+  if (!data || (data.tokenContractAddress != null && data.tokenContractAddress !== tokenAddress) ||
+      (data.chainId != null && String(data.chainId) !== String(chainId))) return null;
   const entries = [
     ...collectRiskEntries(data?.allAnalysis),
     ...collectRiskEntries(data?.swapAnalysis),
@@ -176,13 +187,19 @@ export async function getRiskFlags(tokenAddress, chainId = CHAIN_SOLANA, options
     ...collectRiskEntries(data?.extraAnalysis),
   ];
 
-  const hasRisk = (riskKey) =>
-    entries.some((entry) => entry?.riskKey === riskKey && isAffirmative(entry?.newRiskLabel));
+  const hasRisk = key => {
+    const labels = entries.filter(e => e?.riskKey === key).map(e => String(e.newRiskLabel).trim().toLowerCase());
+    return labels.includes('yes') ? true : labels.length && labels.every(label => label === 'no') ? false : null;
+  };
+  const rawLevel = data.riskLevel ?? data.riskControlLevel;
+  const level = ['string','number'].includes(typeof rawLevel) && /^\d+$/.test(String(rawLevel)) && Number.isSafeInteger(Number(rawLevel)) ? Number(rawLevel) : null;
+  const rug = hasRisk('isLiquidityRemoval'), wash = hasRisk('isWash');
 
   return {
-    is_rugpull: hasRisk("isLiquidityRemoval"),
-    is_wash: hasRisk("isWash"),
-    risk_level: int(data?.riskLevel ?? data?.riskControlLevel),
+    is_rugpull: rug, is_wash: wash, risk_level: level,
+    risk_checked: level != null && entries.some(e => typeof e?.riskKey === 'string' && e.riskKey.trim() &&
+      typeof e.newRiskLabel === 'string' && /^(yes|no)$/i.test(e.newRiskLabel)),
+    risk_coverage: rug == null || wash == null ? 'partial' : 'complete',
     source: "okx-risk-check",
   };
 }
@@ -259,20 +276,24 @@ export async function getClusterList(tokenAddress, chainIndex = CHAIN_SOLANA, li
  */
 export async function getPriceInfo(tokenAddress, chainIndex = CHAIN_SOLANA, options = {}) {
   const serverPayload = await getServerOkxEnrichmentOrNull(tokenAddress, chainIndex, options);
-  if (serverPayload?.price) return serverPayload.price;
+  if (serverPayload?.price) {
+    const p = serverPayload.price;
+    if (p.tokenContractAddress !== tokenAddress || ![p.price,p.ath].every(n => Number.isFinite(n) && n > 0)) return null;
+    return { ...p, price_vs_ath_pct: p.price / p.ath * 100 };
+  }
 
   const data = await okxPost("/api/v6/dex/market/price-info", [
     { chainIndex, tokenContractAddress: tokenAddress },
   ], options);
   const d = Array.isArray(data) ? data[0] : data;
-  if (!d) return null;
-  const price    = parseFloat(d.price    || 0);
-  const maxPrice = parseFloat(d.maxPrice || 0);
+  if (!d || d.tokenContractAddress !== tokenAddress || String(d.chainIndex) !== String(chainIndex)) return null;
+  const price = Number(d.price), maxPrice = Number(d.maxPrice);
+  if (![price, maxPrice].every(n => Number.isFinite(n) && n > 0)) return null;
   return {
     price,
     ath:              maxPrice,
     atl:              parseFloat(d.minPrice || 0),
-    price_vs_ath_pct: maxPrice > 0 ? parseFloat(((price / maxPrice) * 100).toFixed(1)) : null,
+    price_vs_ath_pct: price / maxPrice * 100,
     price_change_5m:  pct(d.priceChange5M),
     price_change_1h:  pct(d.priceChange1H),
     volume_5m:        pct(d.volume5M),

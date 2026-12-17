@@ -87,9 +87,9 @@ const adjustedSizing = applyBaseMintAgeAwareSizing(sizing, {
 });
 assert.equal(adjustedSizing.canonical_sizing_status, "active_position_tier_allocation");
 assert.equal(adjustedSizing.canonical_amount_sol, 2);
-assert.equal(adjustedSizing.multiplier, 1);
-assert.equal(adjustedSizing.desired_adjusted_amount_sol, 2);
-assert.equal(adjustedSizing.adjusted_amount_sol, 2);
+assert.equal(adjustedSizing.multiplier, 0.5);
+assert.equal(adjustedSizing.desired_adjusted_amount_sol, 1);
+assert.equal(adjustedSizing.adjusted_amount_sol, 1);
 assert.equal(adjustedSizing.applied_count, 1);
 assert.equal(adjustedSizing.active_positions, 4);
 assert.equal(adjustedSizing.reserved_position_slots, 1);
@@ -113,6 +113,7 @@ assert.equal(legacySizing.status, "remaining_slots_allocation");
 assert.equal(legacySizing.allocation_divisor, 1);
 assert.equal(legacySizing.amount_sol, 3.9);
 const legacyPolicy = applyBaseMintAgeAwareSizing(legacySizing, {
+  firstExposureSizing: { enabled: false, tokenAgeHoursBelow: 24, sizeMultiplier: 0.5 },
   activeWallet: wallet,
   baseMint: mint,
   confirmedExposureCount: 0,
@@ -170,23 +171,24 @@ const twoPositionPolicy = applyBaseMintAgeAwareSizing(twoPositionSizing, {
   exposureLedgerRevision: 1,
   ageAwareSizingEnabled: false,
 });
-assert.equal(twoPositionPolicy.status, "canonical_passthrough");
-assert.equal(twoPositionPolicy.adjusted_amount_sol, 3.9);
+assert.equal(twoPositionPolicy.status, "age_adjusted");
+assert.equal(twoPositionPolicy.adjusted_amount_sol, 1.95);
 for (const [hours, count] of [[6, 0], [12, 0], [12, 1], [24, 0], [24, 1]]) {
   const at = new Date(Date.parse(observedAt) + hours * 60 * 60 * 1000).toISOString();
   const policy = applyBaseMintAgeAwareSizing(legacySizing, {
     activeWallet: wallet,
     baseMint: mint,
     confirmedExposureCount: count,
-    tokenAgeEvidence: { ...evidence, token_age_hours: hours, age_observed_at: at },
+    tokenAgeEvidence: { ...evidence, token_created_at: observedAt, token_age_hours: hours, age_observed_at: at },
     authorizedAt: at,
     deployAmountSol: 0.5,
     exposureLedgerRevision: 1,
     ageAwareSizingEnabled: false,
   });
-  assert.equal(policy.status, "canonical_passthrough");
-  assert.equal(policy.multiplier, 1);
-  assert.equal(policy.adjusted_amount_sol, 3.9);
+  const reduced = count === 0 && hours < 24;
+  assert.equal(policy.status, reduced ? "age_adjusted" : "canonical_passthrough");
+  assert.equal(policy.multiplier, reduced ? 0.5 : 1);
+  assert.equal(policy.adjusted_amount_sol, reduced ? 1.95 : 3.9);
   assert.equal(policy.exposure_classification, count === 0 ? "first" : "repeat");
 }
 

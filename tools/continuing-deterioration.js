@@ -268,7 +268,7 @@ export function adaptProductionObservation(productionPosition, scanMetadata = {}
   }
 
   const pnlPct = number("pnl_pct", position.pnl_pct);
-  const pnlUsdInput = position.pnl_true_usd ?? position.pnl_usd;
+  const pnlUsdInput = position.pnl_true_usd ?? (position.pnl_currency === 'SOL' ? null : position.pnl_usd);
   const pnlUsd = pnlUsdInput == null ? null : number("pnl_usd", pnlUsdInput);
   const positionValueUsd = number("position_value_usd", position.total_value_true_usd, (value) => value >= 0);
   const unclaimedFeesUsd = number("unclaimed_fees_usd", position.unclaimed_fees_true_usd, (value) => value >= 0);

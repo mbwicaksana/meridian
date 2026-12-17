@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { walletWriter } from '../wallet-write.js';
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { test } from "node:test";
@@ -27,7 +28,8 @@ function settlementHarness(rows) {
   for (const name of ["validateClosedSettlementRow", "validateSettlementLifecycle", "validateSettlementAmounts"]) {
     if (source.includes(`function ${name}(`)) names.push(name);
   }
-  const context = vm.createContext({ URL, AbortController, Buffer, TextDecoder, setTimeout, clearTimeout,
+  names.push('buildCloseSettlementTelemetry', 'buildSettledCloseReason', 'syncCloseReasonWithFinalPnl', 'isMissingNumber', 'isMissingText', 'firstPresentNumber', 'firstPresentText');
+  const context = vm.createContext({ walletWriter, URL, AbortController, Buffer, TextDecoder, setTimeout, clearTimeout,
     CLOSED_SETTLEMENT_MAX_BYTES: 2 * 1024 * 1024, CLOSED_SETTLEMENT_MAX_ROWS: 100, _positionDiscovery: new Map(),
     CLOSED_SETTLEMENT_PAGE_SIZE: 50, CLOSED_SETTLEMENT_MAX_PAGES: 10,
     CLOSED_SETTLEMENT_TIMEOUT_MS: 100, CLOSED_SETTLEMENT_MAX_ATTEMPTS: 2, RECOVERY_RPC_TIMEOUT_MS: 100,
@@ -275,7 +277,7 @@ test("real ledger + close wrapper completed replay makes no marker, mutation or 
   assert.equal(ledger.beginPerformancePending("position", "original").created, true);
   assert.equal((await ledger.recordPerformance(entry)).recorded, true);
   const before = fs.readFileSync(file, "utf8");
-  const context = vm.createContext({ process: { env: {} }, normalizeMint: x => x,
+  const context = vm.createContext({ Date, process: { env: {} }, normalizeMint: x => x,
     getTrackedPosition: () => tracked, getWalletAddress: () => "wallet", beginPerformancePending: ledger.beginPerformancePending,
     _closePositionInner: () => assert.fail("unexpected submission"), queueProductivityClose: () => assert.fail("unexpected side effect") });
   vm.runInContext(["closePosition", "validateAccountedClose", "strictSettlementNumber", "settlementValuesMatch",

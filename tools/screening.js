@@ -1,4 +1,5 @@
 import { config } from "../config.js";
+import { tokenEntryBlock } from '../token-entry-risk.js';
 import { ceilOrganicScore } from "../organic-score.js";
 import { feePriority, poolEntryBlock, poolGuardsEnabled, poolEntryMetrics } from "../pool-entry-policy.js";
 import { isBlacklisted } from "../token-blacklist.js";
@@ -935,7 +936,8 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       }
       p.volume_observation = check.observed;
     }
-    eligible.push(p);
+    // A previous enrichment must not grant risk authority in a later cycle.
+    eligible.push({ ...p, risk_checked: false, risk_coverage: 'unavailable', is_rugpull: null, is_wash: null });
   }
 
   if (config.screening.avoidPvpSymbols && eligible.length > 0) {
@@ -956,7 +958,7 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
     }
   }
 
-  // Enrich with OKX data — advanced info (risk/bundle/sniper) + ATH price (no API key required)
+  // Optional paid enrichments never substitute for the independent risk check.
   if (eligible.length > 0) {
     const { getAdvancedInfo, getPriceInfo, getClusterList, getRiskFlags } = await import("./okx.js");
     checkCurrent();
@@ -971,9 +973,7 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
         ]));
 
         const mintShort = p.base.mint.slice(0, 8);
-        if (adv.status !== "fulfilled")      log("okx", `advanced-info unavailable for ${p.name} (${mintShort})`);
-        if (price.status !== "fulfilled")    log("okx", `price-info unavailable for ${p.name} (${mintShort})`);
-        if (clusters.status !== "fulfilled") log("okx", `cluster-list unavailable for ${p.name} (${mintShort})`);
+        if ([adv,price,clusters].some(r => r.status === 'rejected')) log('okx', `Optional market enrichment unavailable (${mintShort})`);
         if (risk.status !== "fulfilled")     log("okx", `risk-check unavailable for ${p.name} (${mintShort})`);
 
         return {
@@ -1005,8 +1005,12 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       if (risk) {
         eligible[i].is_rugpull = risk.is_rugpull;
         eligible[i].is_wash    = risk.is_wash;
+        eligible[i].risk_checked = risk.risk_checked;
+        eligible[i].risk_coverage = risk.risk_coverage;
+        eligible[i].risk_level = risk.risk_level ?? eligible[i].risk_level;
+        if (risk.risk_coverage === 'partial') log('okx', `${eligible[i].base.mint.slice(0,8)} partial coverage: rug=${risk.is_rugpull ?? 'unknown'} wash=${risk.is_wash ?? 'unknown'}`);
       }
-      if (price) {
+      if (price && eligible[i].price_vs_ath_pct == null) {
         eligible[i].price_vs_ath_pct = price.price_vs_ath_pct;
         eligible[i].ath              = price.ath;
       }
@@ -1017,32 +1021,13 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
         eligible[i].top_cluster_hold_pct = clusters[0]?.holding_pct ?? null;
       }
     }
-    // Wash trading hard filter — fake volume = misleading fee yield
     eligible.splice(0, eligible.length, ...eligible.filter((p) => {
-      if (p.is_wash) {
-        log("screening", `Risk filter: dropped ${p.name} — wash trading flagged`);
-        pushFilteredReason(filteredOut, p, "wash trading flagged", 7);
-        return false;
-      }
-      return true;
+      const block = tokenEntryBlock(config.screening, config.gmgn, p.price_vs_ath_pct, p);
+      if (!block) return true;
+      log('screening', `Risk filter: dropped ${p.name} — ${block.reason}`);
+      pushFilteredReason(filteredOut, p, block.reason, 7);
+      return false;
     }));
-
-    // ATH filter — drop pools where price is too close to ATH
-    const athFilter = config.screening.athFilterPct;
-    if (athFilter != null) {
-      const threshold = 100 + athFilter; // e.g. -20 → threshold = 80 (price must be <= 80% of ATH)
-      const before = eligible.length;
-      eligible.splice(0, eligible.length, ...eligible.filter((p) => {
-        if (p.price_vs_ath_pct == null) return true; // no data → don't filter
-        if (p.price_vs_ath_pct > threshold) {
-          log("screening", `ATH filter: dropped ${p.name} — ${p.price_vs_ath_pct}% of ATH (limit: ${threshold}%)`);
-          pushFilteredReason(filteredOut, p, `price ${p.price_vs_ath_pct}% of ATH > max ${threshold}% limit`, 7);
-          return false;
-        }
-        return true;
-      }));
-      if (eligible.length < before) log("screening", `ATH filter removed ${before - eligible.length} pool(s)`);
-    }
 
     // Drop any pools whose creator is on the dev blocklist (caught via advanced-info)
     const before = eligible.length;

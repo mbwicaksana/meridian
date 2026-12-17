@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { atomicWriteJson } from "./utils/atomic-write.js";
+import { cloneFilterSnapshot } from './filter-snapshot.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PATH_ENV = "BASE_MINT_EXPOSURES_PATH";
@@ -271,7 +272,7 @@ export function allowlistExposureTelemetry(fields) {
 function validateTransaction(tx, label) {
   exactKeys(tx,
     ["signature", "role", "recent_blockhash", "last_valid_block_height", "journaled_at", "send_observations"],
-    [], label);
+    ['filter_snapshot'], label);
   text(tx.signature, `${label}.signature`);
   text(tx.role, `${label}.role`);
   text(tx.recent_blockhash, `${label}.recent_blockhash`);
@@ -341,6 +342,13 @@ function validateAttempt(attempt, attemptId, label, identity = null) {
   const signatures = new Set();
   attempt.signed_transactions.forEach((tx, index) => {
     validateTransaction(tx, `${label}.signed_transactions[${index}]`);
+    if (tx.filter_snapshot !== undefined) {
+      const snapshot = cloneFilterSnapshot(tx.filter_snapshot);
+      if (!snapshot || !attempt.position_address || snapshot.pool !== attempt.pool_address ||
+          snapshot.base_mint !== identity?.baseMint || Buffer.byteLength(JSON.stringify(snapshot)) > 32_768) {
+        fail(EXPOSURE_ERROR_CODES.INVALID, `${label} signed filter evidence conflicts with reservation`);
+      }
+    }
     if (signatures.has(tx.signature)) fail(EXPOSURE_ERROR_CODES.INVALID, `${label} has a duplicate transaction signature`);
     signatures.add(tx.signature);
   });
@@ -817,7 +825,7 @@ function findAttempt(ledger, walletId, mintId, attemptId) {
   return { attempt, mint: ledger.wallets[walletId].mints[mintId] };
 }
 
-export function journalSignedTransaction({ wallet, baseMint, attemptId, signature, role, recentBlockhash, lastValidBlockHeight, positionAddress, journaledAt = new Date().toISOString(), ...options }) {
+export function journalSignedTransaction({ wallet, baseMint, attemptId, signature, role, recentBlockhash, lastValidBlockHeight, positionAddress, filterSnapshot = null, journaledAt = new Date().toISOString(), ...options }) {
   return mutateLedger(options, ledger => {
     const { attempt } = findAttempt(ledger, wallet, baseMint, attemptId);
     if (!new Set(["reserved", "ready_to_submit", "submitted", "confirmation_pending", "ambiguous"]).has(attempt.status)) fail(EXPOSURE_ERROR_CODES.RECONCILIATION, "Attempt cannot journal a transaction in its current state", { status: attempt.status });
@@ -834,7 +842,8 @@ export function journalSignedTransaction({ wallet, baseMint, attemptId, signatur
       if (attempt.position_address && attempt.position_address !== positionAddress) fail(EXPOSURE_ERROR_CODES.CONFLICT, "Expected position conflicts with reservation");
       attempt.position_address = positionAddress;
     }
-    attempt.signed_transactions.push({ signature, role, recent_blockhash: recentBlockhash, last_valid_block_height: lastValidBlockHeight, journaled_at: journaledAt, send_observations: [] });
+    attempt.signed_transactions.push({ signature, role, recent_blockhash: recentBlockhash, last_valid_block_height: lastValidBlockHeight, journaled_at: journaledAt, send_observations: [],
+      ...(filterSnapshot == null ? {} : { filter_snapshot: structuredClone(filterSnapshot) }) });
     if (attempt.status === "reserved") attempt.status = "ready_to_submit";
     attempt.updated_at = journaledAt;
     return { attempt: structuredClone(attempt), idempotent: false };

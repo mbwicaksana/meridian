@@ -50,7 +50,7 @@ test("index.js suppresses in confirmAutomaticStopLoss (prevents 2-tick accumulat
   const fnBlock = indexSrc.slice(fnStart, fnEnd);
   assert.ok(fnBlock.includes("stopLossSuppressPriceFailure"), "must check config flag");
   assert.ok(fnBlock.includes("price_missing_raw"), "must check price_missing_raw");
-  assert.ok(fnBlock.includes("<= -90"), "must use -90% threshold");
+  assert.ok(fnBlock.includes("&& priceMissingThisTick"), "missing prices cannot confirm an automatic stop, even for smaller apparent losses");
   assert.ok(fnBlock.includes("return null"), "must return null (no SL) when suppressed");
 });
 

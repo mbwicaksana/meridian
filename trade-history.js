@@ -13,7 +13,7 @@ const POLICY_EVIDENCE_FIELDS = Object.freeze([
   "explicit_override", "explicit_amount_sol", "exposure_attempt_id", "exposure_ledger_revision",
 ]);
 const EXTREMA_FIELDS = Object.freeze(["peak_pnl_pct", "peak_pnl_usd", "lowest_pnl_pct", "lowest_pnl_usd"]);
-const CLOSE_EVIDENCE_FIELDS = Object.freeze(["fee_per_tvl_24h"]);
+const CLOSE_EVIDENCE_FIELDS = Object.freeze(["fee_per_tvl_24h", "trigger_pnl_sol", "trigger_pnl_currency"]);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultDataDirectory = process.env.MERIDIAN_LESSONS_PATH
@@ -84,6 +84,8 @@ export function buildTradeHistoryRecord(performance) {
       decision_code: performance.decision_code ?? null,
       trigger_pnl_pct: performance.trigger_pnl_pct ?? performance.trigger_snapshot?.trigger_pnl_pct ?? null,
       trigger_pnl_usd: performance.trigger_pnl_usd ?? performance.trigger_snapshot?.trigger_pnl_usd ?? null,
+      trigger_pnl_sol: performance.trigger_pnl_sol ?? performance.trigger_snapshot?.trigger_pnl_sol ?? null,
+      trigger_pnl_currency: performance.trigger_pnl_currency ?? performance.trigger_snapshot?.trigger_pnl_currency ?? null,
       trigger_time: performance.trigger_time ?? performance.trigger_snapshot?.trigger_ts ?? null,
       trigger_observation_id: performance.trigger_observation_id ?? performance.trigger_snapshot?.trigger_observation_id ?? null,
       trigger_observed_at: performance.trigger_observed_at ?? performance.trigger_snapshot?.trigger_observed_at ?? null,
@@ -238,6 +240,8 @@ export function rebuildTradeHistoryViews() {
     settlement_source: record.close?.settlement?.source ?? null,
     pnl_usd: record.close?.settlement?.pnl_usd ?? null,
     pnl_pct: record.close?.settlement?.pnl_pct ?? null,
+    settled_pnl_usd: record.close?.settlement?.settled_pnl_usd ?? null,
+    settled_pnl_pct: record.close?.settlement?.settled_pnl_pct ?? null,
     fees_earned_usd: record.close?.settlement?.fees_earned_usd ?? null,
     actual_fee_per_tvl_24h: record.close?.fee_per_tvl_24h ?? null,
     ...Object.fromEntries(EXTREMA_FIELDS.map((field) => [field, record.close?.settlement?.[field] ?? null])),
@@ -266,6 +270,7 @@ export function rebuildTradeHistoryViews() {
       outcome_code: null, close_reason: null, strategy: null, bin_range: null, amount_sol: null, initial_value_usd: null,
       ...Object.fromEntries(POLICY_EVIDENCE_FIELDS.map((field) => [field, null])),
       settlement_status: null, settlement_source: null, pnl_usd: null, pnl_pct: null, fees_earned_usd: null, actual_fee_per_tvl_24h: null,
+      settled_pnl_usd: null, settled_pnl_pct: null,
       ...Object.fromEntries(EXTREMA_FIELDS.map((field) => [field, null])),
       volatility: null, fee_tvl_ratio: null, organic_score: null, snapshot_status: null, json_file: null,
     });

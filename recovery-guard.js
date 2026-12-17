@@ -55,7 +55,8 @@ export function createRecoveryGuard({ file } = {}) {
       || scan?.error || scan?.scan_error || scan?._wideRangeIncomplete
       || !Array.isArray(scan.positions) || scan.total_positions !== scan.positions.length
       || p.scan_complete !== true || p.scan_error || p.valuation_complete === false
-      || p.price_missing || p.deposits_missing || p.pnl_pct_suspicious || p.bin_driven_spike
+      || p.price_missing || p.price_missing_raw || p.deposits_missing || p.deposits_missing_raw
+      || p.pnl_fallback || p.pnl_pct_suspicious || p.bin_driven_spike
       || !Number.isFinite(p.pnl_pct)) {
       s.arm = 0; s.exit = 0;
       return result("invalid_observation");

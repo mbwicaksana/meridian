@@ -123,6 +123,40 @@ export function buildPortfolioSnapshot(walletBalance, positionScan, capturedAt =
   });
 }
 
+// For reporting only. Never feed a subtotal back into wallet valuation, sizing,
+// daily limits or the last complete comparison baseline.
+export function partialPortfolioReport(balance, scan, capturedAt = Date.now()) {
+  const wallet = balance?.wallet?.trim();
+  if (!wallet || balance.error || !Array.isArray(balance.tokens)) throw Error('Wallet balance unavailable');
+  assertCompletePositionScan(scan, wallet, capturedAt);
+  const sol = finiteNonNegative(balance.sol, 'Free SOL');
+  const priced = n => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+  const solPriced = priced(balance.sol_price) && balance.sol_price > 0;
+  let missingTokens = 0, missingPositions = 0, known = 0;
+  // getWalletBalances includes the free SOL row in tokens.
+  for (const token of balance.tokens) {
+    const held = finiteNonNegative(token.balance, 'Token balance') > 0 || /^[1-9]\d*$/.test(token.raw_amount);
+    if (!held) continue;
+    if (!priced(token.usd)) missingTokens++;
+    else known += token.usd;
+  }
+  for (const p of scan.positions) {
+    if (p.valuation_complete !== true || p.price_missing_raw || p.pnl_inputs_raw?.price_missing ||
+        !priced(p.total_value_true_usd) || !priced(p.unclaimed_fees_true_usd)) missingPositions++;
+    else known += p.total_value_true_usd + p.unclaimed_fees_true_usd;
+  }
+  if (!missingTokens && !missingPositions && solPriced) return null;
+  return [
+    '<b>Daily Wallet Report — PARTIAL VALUATION</b>',
+    `Liquid SOL: ${sol.toFixed(6)} SOL`,
+    `SOL price: ${solPriced ? '$' + balance.sol_price.toFixed(2) : 'unavailable'}`,
+    `Open positions: ${scan.positions.length}`,
+    `Priced balances and LP fees only: $${finiteNonNegative(known, 'Subtotal').toFixed(2)}`,
+    `Excluded: ${missingTokens} unpriced wallet balances and ${missingPositions} unpriced positions.`,
+    'Portfolio total and change unavailable. Last complete baseline retained.',
+  ].join('\n');
+}
+
 export function validatePortfolioSnapshot(snapshot) {
   if (!snapshot || snapshot.schema_version !== SNAPSHOT_SCHEMA_VERSION) return null;
   const wallet = typeof snapshot.wallet === "string" ? snapshot.wallet.trim() : "";

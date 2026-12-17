@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { snapshotNames, snapshotStream } from './snapshot-logs.js';
 import { fileURLToPath } from "node:url";
 import { pathToFileURL } from "node:url";
 import { classifyCrossSource, classifyTrailingCrossSource, isCoherent, isStructurallyEligible } from "../positive-exit-authority.js";
@@ -37,8 +38,7 @@ function readJson(file) {
 function snapshotFiles() {
   return SNAPSHOT_DIRS.flatMap((directory) => {
     if (!fs.existsSync(directory)) return [];
-    return fs.readdirSync(directory)
-      .filter((name) => /^snapshots-\d{4}-\d{2}-\d{2}\.jsonl$/.test(name))
+    return snapshotNames(directory)
       .map((name) => path.join(directory, name));
   }).sort().map((file) => ({ file, size: fs.statSync(file).size }));
 }
@@ -66,7 +66,7 @@ async function loadSnapshots(byPosition, files) {
   const seen = new Set();
   for (const input of files) {
     if (input.size === 0) continue;
-    const stream = fs.createReadStream(input.file, { encoding: "utf8", start: 0, end: input.size - 1 });
+    const stream = snapshotStream(input.file, input.size);
     const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
     for await (const line of lines) {
       if (!line.trim()) continue;

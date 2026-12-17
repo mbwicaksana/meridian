@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { walletWriter } from '../wallet-write.js';
 import { test } from "node:test";
 import { memory, tracked, install, EPOCH } from "./test-v280-state-harness.js";
 
@@ -6,7 +7,7 @@ function adapter(position = tracked(), { evidence, settled = false, pending = []
   const h = memory(position);
   const calls = { exact: 0, accounting: 0, protection: 0 };
   Object.assign(h.context, {
-    POSITIONS_CACHE_TTL: 300_000, _positionSyncInflight: new Map(), _positionsCacheAt: 0,
+    walletWriter, POSITIONS_CACHE_TTL: 300_000, _positionSyncInflight: new Map(), _positionsCacheAt: 0,
     _positionDiscovery: new Map(), _positionProtection: new Map(),
     verifyTrackedPosition: async () => { calls.exact++; return evidence; },
     refreshOmittedPositionProtection: async () => { calls.protection++; },

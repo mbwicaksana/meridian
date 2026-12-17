@@ -10,6 +10,7 @@ const SCREENING_THRESHOLD_KEYS = Object.freeze([
   "timeframe", "category", "minTokenFeesSol", "avoidPvpSymbols", "blockPvpSymbols",
   "maxBundlePct", "maxBotHoldersPct", "maxTop10Pct", "allowedLaunchpads", "blockedLaunchpads",
   "minTokenAgeHours", "maxTokenAgeHours", "athFilterPct", "loneCandidateMinDegen",
+  "requireOkxRiskCheck", "blockOkxRugpull",
 ]);
 
 const GMGN_THRESHOLD_KEYS = Object.freeze([
@@ -37,6 +38,7 @@ const OBSERVED_KEYS = Object.freeze([
   "gmgn_low_fee_low_volume_volume_threshold_usd", "gmgn_low_fee_low_volume_would_reject",
   "okx_bundle_holding_pct", "okx_sniper_holding_pct", "okx_risk_level", "okx_is_rugpull",
   "okx_is_wash_trading", "launchpad", "price_as_pct_of_ath", "gmgn_kol_count",
+  "okx_risk_coverage", "entry_risk_checked_at",
   "smart_wallets_present", "gmgn_score", "indicator_status", "token_created_at", "token_age_source",
 ]);
 const TOP_LEVEL_KEYS = new Set(["schema_version", "captured_at", "source", "pool", "base_mint", "candidate_name", "observed", "thresholds", "filter_result"]);
@@ -196,6 +198,7 @@ export function buildFilterSnapshot({
       okx_bundle_holding_pct: finite(pool.bundle_pct),
       okx_sniper_holding_pct: finite(pool.sniper_pct),
       okx_risk_level: finite(pool.risk_level),
+      okx_risk_coverage: boundedString(pool.risk_coverage, 16),
       okx_is_rugpull: presentBoolean(pool.is_rugpull),
       okx_is_wash_trading: presentBoolean(pool.is_wash),
       launchpad: boundedString(pool.launchpad ?? ti.launchpad, 80),

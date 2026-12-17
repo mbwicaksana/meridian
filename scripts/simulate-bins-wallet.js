@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import { snapshotNames, snapshotText } from './snapshot-logs.js';
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeBinsBelow } from "../tools/bins-helper.js";
@@ -102,12 +103,10 @@ function parseArgs() {
 
 function loadSnapshots() {
   const snapshots = new Map();
-  const files = fs.readdirSync(path.join(ROOT, "logs"))
-    .filter((name) => /^snapshots-\d{4}-\d{2}-\d{2}\.jsonl$/.test(name))
-    .sort();
+  const files = snapshotNames(path.join(ROOT, 'logs'));
   let malformedRows = 0;
   for (const name of files) {
-    const lines = fs.readFileSync(path.join(ROOT, "logs", name), "utf8").split(/\r?\n/);
+    const lines = snapshotText(path.join(ROOT, 'logs', name)).split(/\r?\n/);
     for (const line of lines) {
       if (!line.trim()) continue;
       let row;

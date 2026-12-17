@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 import * as authority from "../positive-exit-authority.js";
+import { normalizeTrailingTiers, legacyTrailingTiers } from '../trailing-tiers.js';
 
 export const source = (file) => fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 export function functionSource(file, name) {
@@ -47,7 +48,7 @@ export function memory(position = tracked()) {
     static now() { return now; }
   }
   const context = vm.createContext({
-    ...authority, Date: Clock, setTimeout, clearTimeout,
+    ...authority, normalizeTrailingTiers, legacyTrailingTiers, Date: Clock, setTimeout, clearTimeout,
     load: () => clone(stored), save: (state) => { stored = clone(state); }, log: () => {},
     SYNC_GRACE_MS: 5 * 60_000, MAX_RECENT_EVENTS: 20,
     PATH_SAMPLE_WINDOW_MS: 5 * 60_000, PATH_SAMPLE_LIMIT: 200, _trailingTpGraceUntil: 0,

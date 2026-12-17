@@ -61,8 +61,9 @@ for p in sorted(ROOT.glob('logs/agent-*.log')):
 for values in pool_samples.values():
     values.sort()
 
-for p in sorted(ROOT.glob('logs/snapshots-*.jsonl')):
-    for line in p.open(errors='replace'):
+from snapshot_logs import snapshot_files, open_snapshot
+for p in snapshot_files(ROOT/'logs'):
+    for line in open_snapshot(p, errors='replace'):
         if '"pnl_tick"' not in line and '"yield_persistence_shadow"' not in line:
             continue
         counts['snapshot_lines'] += 1

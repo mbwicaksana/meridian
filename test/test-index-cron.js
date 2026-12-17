@@ -1,361 +1,109 @@
-/**
- * Source-level inspection tests for index.js fixes.
- * Verifies:
- *   - stopCronJobs clears peak/trailing confirmation timers and the timer maps
- *   - getDeterministicCloseRule cooldown bypass for critical rules (Rule 1 & 3)
- *   - Rule 2 uses position.pnl_pct (Opsi B — instant TP, no peak confirmation)
- * Run: node test/test-index-cron.js
- */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import vm from 'node:vm';
+import { install } from './test-v280-state-harness.js';
+import { createWalletWriter, exitPriority } from '../wallet-write.js';
+import { buildScreeningCron } from '../screening-schedule.js';
 
-import assert from "node:assert";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.join(__dirname, "..");
-
-// ─── Test harness ──────────────────────────────────────────────
-let passed = 0;
-let failed = 0;
-const failures = [];
-
-function test(name, fn) {
-  try {
-    fn();
-    passed++;
-    console.log(`  ✅ ${name}`);
-  } catch (e) {
-    failed++;
-    failures.push({ name, error: e.message });
-    console.log(`  ❌ ${name}`);
-    console.log(`     ${e.message}`);
-  }
+// Run the actual poll, dispatch and lock lifecycle with virtual timers. No bot,
+// wallet, filesystem state or network is started in this test.
+function fixture() {
+  const intervals = new Set(), tasks = new Set(), writes = [], ticks = [], errors = [];
+  const walletWriter = createWalletWriter();
+  const tracked = Object.fromEntries(['a','b','c'].map(position => [position, {
+    position, pool:'pool-'+position, owner_wallet:'wallet', closed:false, lifecycle_generation:1,
+    deployed_at:new Date(Date.now()-100000).toISOString(), close_intent_active:false,
+  }]));
+  const noop = () => {};
+  const scan = () => ({wallet:'wallet',positions:Object.values(tracked).filter(p=>!p.closed).map(p=>({
+    pool:p.pool,position:p.position,pair:p.position,scan_complete:true,source_observation_id:'id-'+ticks.length,
+    source_observed_at:new Date().toISOString(),pnl_pct:p.pnl_pct??1,action:p.action,
+  }))});
+  const context = vm.createContext({
+    Date,performance,buildScreeningCron,exitPriority,walletWriter,flipEvidence:new Map(),_confirmedStops:new Map(),
+    _cronGeneration:0,_cronTasks:[],_managementBusy:true,_screeningBusy:true,_pnlPollBusy:false,shutdownStarted:false,
+    _pnlSnapshotSequence:0,_smartWalletRefreshRetryTimer:null,_closeInFlightPositions:new Set(),_closeReconciliationPending:new Map(),
+    cron:{schedule(expression,callback,options){const task={expression,callback,options,stop:()=>tasks.delete(task)};tasks.add(task);return task;}},
+    setInterval(callback,ms){const timer={callback,ms,unref:()=>timer};intervals.add(timer);return timer;},
+    clearInterval:timer=>intervals.delete(timer),clearTimeout, migrateLegacyPeaks:noop,pruneClosedPositionsRetainingPending:noop,
+    config:{schedule:{managementIntervalMin:10,screeningIntervalMin:5,screeningOffsetMin:0},pnl:{pollIntervalSec:3},management:{stopLossPct:-15}},
+    getWalletAddress:()=> 'wallet',getTrackedPositions:()=>Object.values(tracked),getTrackedPosition:id=>tracked[id],
+    getMyPositions:async()=>scan(),selectPositionProtectionScan:result=>result,writeLivePositions:noop,
+    log:(type,msg)=>{if(type==='cron_error')errors.push(msg);},logSnapshot:s=>ticks.push(s.position),
+    isClaimCooldownActive:()=>false,reloadManagementConfig:noop,repairPositionFromExposure:noop,recordPositionSnapshot:noop,
+    recordFlipTick:noop,flipRpc:noop,flipHistoryRoot:'',reconcileFlips:async()=>{},getDeterministicCloseRule:()=>null,
+    registerExitSignal:()=>({fire:false}),buildPnlTickSnapshot:p=>p,displayManagementPair:p=>p.pair,
+    evaluatePnlPollPosition:p=>{
+      if(p.action==='TRAILING_TP')tracked[p.position].close_intent_active=true;
+      return {priorityExit:p.action?{action:'CLOSE',exit_action:p.action,reason:p.action}:null};
+    },
+    clearCloseIntent:id=>{tracked[id].close_intent_active=false;},sendMessage:async()=>{},
+    executeTool:(name,args)=>walletWriter.run(name,args.position_address,()=>new Promise(resolve=>writes.push({args,resolve}))),
+  });
+  install(context,'tools/dlmm.js',['trackedPositionIdentity','isCurrentProtectionObservation']);
+  install(context,'index.js',['stopCronJobs','startCronJobs','bindExitObservation','releaseUnusedExit','prioritizeConfirmedStop',
+    'executeManagementActions','buildTriggerSnapshot','formatCloseExecutionResult']);
+  context.startCronJobs();
+  return {context,tracked,intervals,tasks,writes,ticks,errors,scan,poll:()=>context._cronTasks._pnlPollInterval.callback()};
 }
 
-// ─── Read index.js source for inspection-based tests ────────────────────────
-const indexSource = fs.readFileSync(path.join(ROOT, "index.js"), "utf-8");
-
-console.log("\n── index.js cron & close-rule tests ──\n");
-
-// ─── Extract stopCronJobs function body ─────────────────────────────────────
-function extractFunction(src, fnName) {
-  const start = src.indexOf(`function ${fnName}(`);
-  if (start < 0) return "";
-  // Find the matching closing brace by counting braces
-  let depth = 0;
-  let entered = false;
-  let end = start;
-  for (let i = start; i < src.length; i++) {
-    const c = src[i];
-    if (c === "{") { depth++; entered = true; }
-    else if (c === "}") { depth--; if (entered && depth === 0) { end = i + 1; break; } }
-  }
-  return src.slice(start, end);
-}
-
-const stopCronJobsSrc = extractFunction(indexSource, "stopCronJobs");
-assert.ok(stopCronJobsSrc.length > 0, "stopCronJobs function not found in index.js");
-
-// ─── Extract getDeterministicCloseRule function body ────────────────────────
-const closeRuleSrc = extractFunction(indexSource, "getDeterministicCloseRule");
-assert.ok(closeRuleSrc.length > 0, "getDeterministicCloseRule function not found in index.js");
-
-// ─── Test 1: stopCronJobs clears _peakConfirmTimers ─────────────────────────
-test("stopCronJobs still references _peakConfirmTimers", () => {
-  assert.ok(
-    stopCronJobsSrc.includes("_peakConfirmTimers"),
-    "stopCronJobs should reference _peakConfirmTimers"
-  );
+test('stop loss wins the scan; a stalled settlement or swap never pauses other positions or queues a stale close',async()=>{
+  const h=fixture();
+  Object.assign(h.tracked.a,{action:'TRAILING_TP'});
+  Object.assign(h.tracked.b,{action:'STOP_LOSS',pnl_pct:-16});
+  await h.poll();
+  assert.deepEqual(h.errors,[]);assert.deepEqual(h.ticks,['a','b','c']);
+  assert.equal(h.writes[0].args.position_address,'b');assert.equal(h.tracked.a.close_intent_active,false);
+  assert.equal((await h.context.walletWriter.run('deploy_position',null,()=>assert.fail())).blocked,true);
+  Object.assign(h.tracked.c,{action:'STOP_LOSS',pnl_pct:-17});
+  await h.poll();await h.poll();
+  assert.deepEqual(h.ticks,['a','b','c','a','c','a','c']);assert.equal(h.writes.length,1);
+  Object.assign(h.tracked.c,{action:null,pnl_pct:-2});
+  h.tracked.a.action=null;h.tracked.b.closed=true;h.writes[0].resolve({success:true});
+  await new Promise(resolve=>setImmediate(resolve));await h.poll();
+  assert.equal(h.writes.length,1);assert.equal(h.context._confirmedStops.size,0);assert.deepEqual(h.errors,[]);
 });
 
-// ─── Test 2: stopCronJobs clears _trailingDropConfirmTimers ─────────────────
-test("stopCronJobs still references _trailingDropConfirmTimers", () => {
-  assert.ok(
-    stopCronJobsSrc.includes("_trailingDropConfirmTimers"),
-    "stopCronJobs should reference _trailingDropConfirmTimers"
-  );
+test('a confirmed withdrawal releases the writer for a second stop, serializes swaps and blocks entry until both settle',async()=>{
+  const writer=createWalletWriter();
+  let endA,endB,swapped=false;
+  const a=writer.run('close_position','a',async()=>{
+    writer.beginSettlement('a');await new Promise(r=>{endA=r;});await writer.resumeClose('a');swapped=true;
+  });
+  assert.equal(writer.canClose,true);assert.equal(writer.closing('a'),true);
+  assert.equal((await writer.run('close_position','a',()=>assert.fail())).blocked,true);
+  assert.equal((await writer.run('deploy_position',null,()=>assert.fail())).blocked,true);
+  const b=writer.run('close_position','b',async()=>{await new Promise(r=>{endB=r;});writer.beginSettlement('b');});
+  endA();await new Promise(r=>setImmediate(r));assert.equal(swapped,false);
+  endB();await Promise.all([a,b]);assert.equal(swapped,true);assert.equal(writer.busy,false);
 });
 
-// ─── Test 3: stopCronJobs clears all timers with clearTimeout ──────────────
-test("stopCronJobs clears confirmation timers with clearTimeout", () => {
-  assert.ok(
-    stopCronJobsSrc.includes("clearTimeout"),
-    "stopCronJobs should call clearTimeout on confirmation timers"
-  );
+test('pending reconciliation never resubmits; a replaced lifecycle retains its own close intent',async()=>{
+  const h=fixture();h.tracked.a.action='TRAILING_TP';await h.poll();
+  h.tracked.a.lifecycle_generation++;
+  h.writes[0].resolve({success:false,retry_blocked:true,reconciliation_pending:true,close_attempt_id:'one'});
+  await new Promise(resolve=>setImmediate(resolve));await h.poll();
+  assert.equal(h.writes.length,1);assert.equal(h.tracked.a.close_intent_active,true);assert.deepEqual(h.errors,[]);
 });
 
-// ─── Test 4: stopCronJobs calls .clear() on both timer maps ─────────────────
-test("stopCronJobs calls .clear() on both timer maps", () => {
-  const peakClearIdx = stopCronJobsSrc.indexOf("_peakConfirmTimers.clear()");
-  const trailingClearIdx = stopCronJobsSrc.indexOf("_trailingDropConfirmTimers.clear()");
-  assert.ok(peakClearIdx >= 0, "stopCronJobs should call _peakConfirmTimers.clear()");
-  assert.ok(trailingClearIdx >= 0, "stopCronJobs should call _trailingDropConfirmTimers.clear()");
+test('restart cancels stale reads, removes old audit and poll timers, and coalesces overlapping polls',async()=>{
+  const h=fixture();let resume,reads=0;
+  h.context.getMyPositions=()=>{reads++;return new Promise(resolve=>{resume=resolve;});};
+  const pending=h.poll();await h.poll();assert.equal(reads,1);
+  const old=[...h.intervals];h.context.startCronJobs();
+  assert.equal(h.intervals.size,3);assert.ok(old.every(t=>!h.intervals.has(t)));
+  resume(h.scan());await pending;assert.deepEqual(h.ticks,[]);
+  h.context.getMyPositions=async()=>{throw Error('offline');};await h.poll();
+  assert.match(h.errors[0],/offline/);assert.equal(h.context._pnlPollBusy,false);
+  h.context.stopCronJobs();assert.equal(h.intervals.size,0);assert.equal(h.tasks.size,0);
 });
 
-// ─── Test 5: cooldown bypass for Rule 1 (SL) ────────────────────────────────
-test("getDeterministicCloseRule bypass cooldown for Rule 1 (SL)", () => {
-  assert.ok(
-    closeRuleSrc.includes("closeRule.rule === 1") || indexSource.includes("closeRule.rule === 1"),
-    "cooldown bypass should check 'closeRule.rule === 1' for stop loss"
-  );
+test('cron recovers recent drift once and never replays a stale backlog',async()=>{
+  const h=fixture();let calls=0;
+  h.context.runScreeningCycle=async()=>{calls++;};
+  const task=[...h.tasks].find(t=>t.expression===buildScreeningCron(5,0));
+  assert.ok(task.options.recoverMissedExecutions);
+  const due=new Date(Math.floor(Date.now()/60000)*60000);
+  await task.callback(new Date(Date.now()-121000));await task.callback(due);await task.callback(new Date(+due+600));
+  assert.equal(calls,1);
 });
-
-// ─── Test 6: cooldown bypass for Rule 3 (pumped) ────────────────────────────
-test("getDeterministicCloseRule bypass cooldown for Rule 3 (pumped)", () => {
-  assert.ok(
-    indexSource.includes("closeRule.rule === 3"),
-    "cooldown bypass should check 'closeRule.rule === 3' for pumped above range"
-  );
-});
-
-// ─── Test 7: cooldown bypass uses bypassCooldown variable ───────────────────
-test("cooldown bypass uses bypassCooldown variable", () => {
-  assert.ok(
-    indexSource.includes("bypassCooldown"),
-    "cooldown bypass should be captured in a 'bypassCooldown' variable"
-  );
-});
-
-// ─── Test 8: cooldown bypass logs 'cooldown bypassed' ───────────────────────
-test("cooldown bypass logs 'cooldown bypassed'", () => {
-  assert.ok(
-    indexSource.includes("cooldown bypassed"),
-    "log message for bypass should contain 'cooldown bypassed'"
-  );
-});
-
-// ─── Test 9: Rule 2 uses position.pnl_pct (Opsi B) ──────────────────────────
-test("getDeterministicCloseRule Rule 2 uses position.pnl_pct", () => {
-  assert.ok(
-    closeRuleSrc.includes("position.pnl_pct >= managementConfig.takeProfitPct"),
-    "Rule 2 (take profit) should use 'position.pnl_pct >= managementConfig.takeProfitPct' (Opsi B — instant TP)"
-  );
-  assert.ok(
-    !closeRuleSrc.includes("tracked?.peak_pnl_pct >= managementConfig.takeProfitPct"),
-    "Rule 2 should NOT use tracked?.peak_pnl_pct (old peak confirmation removed)"
-  );
-});
-
-// ─── Test 10: Rule 2 does NOT use tracked.peak_pnl_pct ──────────────────────
-test("getDeterministicCloseRule Rule 2 does NOT use tracked.peak_pnl_pct", () => {
-  const rule2Idx = closeRuleSrc.indexOf('rule: 2');
-  assert.ok(rule2Idx >= 0, "Rule 2 not found in getDeterministicCloseRule");
-  const after = closeRuleSrc.slice(rule2Idx);
-  const nextRuleIdx = after.indexOf('rule: 3');
-  const rule2Block = nextRuleIdx >= 0 ? after.slice(0, nextRuleIdx) : after;
-  const beforeRule2 = closeRuleSrc.slice(0, rule2Idx);
-  const fullRule2Area = beforeRule2.slice(beforeRule2.lastIndexOf("if ("));
-  assert.ok(
-    !fullRule2Area.includes("tracked?.peak_pnl_pct"),
-    "Rule 2 block must NOT use 'tracked?.peak_pnl_pct' — should use position.pnl_pct (Opsi B)"
-  );
-});
-
-// ─── Test 11: Rule 1 still uses position.pnl_pct ────────────────────────────
-test("getDeterministicCloseRule Rule 1 still uses position.pnl_pct", () => {
-  // Rule 1's condition precedes the 'rule: 1' return — check the span from
-  // the previous rule boundary (or function start) up to and including Rule 1.
-  const rule1Idx = closeRuleSrc.indexOf('rule: 1');
-  assert.ok(rule1Idx >= 0, "Rule 1 not found in getDeterministicCloseRule");
-  // Walk backwards to find the start of the if-block containing 'rule: 1'
-  // (it begins at the nearest 'if (' that precedes the return statement)
-  const before = closeRuleSrc.slice(0, rule1Idx);
-  const ifIdx = before.lastIndexOf('if (');
-  const rule1Block = ifIdx >= 0 ? closeRuleSrc.slice(ifIdx, rule1Idx + 20) : closeRuleSrc.slice(0, rule1Idx + 20);
-  assert.ok(
-    rule1Block.includes("position.pnl_pct"),
-    "Rule 1 (stop loss) block should still reference position.pnl_pct"
-  );
-});
-
-// ─── Test 12: PnL poller records snapshots ─────────────────────────────────
-test("PnL poller calls recordPositionSnapshot", () => {
-  // Find the PnL poller loop — the normal path (after fast-path return) iterates
-  // result.positions and calls recordPositionSnapshot.
-  // Look for the occurrence AFTER the pnlPollInterval setInterval.
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  assert.ok(pollerStart >= 0, "PnL poller setInterval not found");
-  const afterPoller = indexSource.slice(pollerStart);
-  const snapshotIdx = afterPoller.indexOf("recordPositionSnapshot(p.pool, p)");
-  assert.ok(snapshotIdx >= 0, "recordPositionSnapshot not found in PnL poller");
-});
-
-// ─── Test 13: PnL poller guard no longer blocks on _screeningBusy ──────────
-test("PnL poller guard does NOT include _screeningBusy", () => {
-  // The guard line should be: if (_managementBusy || _pnlPollBusy) return;
-  // It must NOT contain _screeningBusy — otherwise SL is not checked during screening.
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  assert.ok(pollerStart >= 0, "PnL poller setInterval not found");
-  const guardBlock = indexSource.slice(pollerStart, pollerStart + 200);
-  const guardLine = guardBlock.slice(guardBlock.indexOf("if (_management"));
-  const guardEnd = guardLine.indexOf("return;");
-  const guard = guardLine.slice(0, guardEnd + 7);
-  assert.ok(
-    guard.includes("_managementBusy"),
-    "Guard should include _managementBusy"
-  );
-  assert.ok(
-    guard.includes("_pnlPollBusy"),
-    "Guard should include _pnlPollBusy"
-  );
-  assert.ok(
-    !guard.includes("_screeningBusy"),
-    "Guard must NOT include _screeningBusy — SL must be checked during screening"
-  );
-});
-
-// ─── Test 14: SL fast-path block REMOVED (normal path always runs) ──────────
-test("SL fast-path block REMOVED — no 'if (_screeningBusy)' in poller", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  assert.ok(pollerStart >= 0, "PnL poller setInterval not found");
-  const pollerEnd = indexSource.indexOf("}, pnlPollIntervalMs);", pollerStart);
-  const pollerBlock = indexSource.slice(pollerStart, pollerEnd + 20);
-  assert.ok(
-    !pollerBlock.includes("if (_screeningBusy) {"),
-    "Fast-path 'if (_screeningBusy)' block should be REMOVED — normal path always runs"
-  );
-});
-
-// ─── Test 15: Normal path runs during screening (no early return) ──────────
-test("Normal path (recordPositionSnapshot + updatePnlAndCheckExits) runs unconditionally", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  const pollerEnd = indexSource.indexOf("}, pnlPollIntervalMs);", pollerStart);
-  const pollerBlock = indexSource.slice(pollerStart, pollerEnd + 20);
-  assert.ok(
-    pollerBlock.includes("recordPositionSnapshot"),
-    "Normal path should call recordPositionSnapshot"
-  );
-  assert.ok(
-    pollerBlock.includes("updatePnlAndCheckExits"),
-    "Normal path should call updatePnlAndCheckExits"
-  );
-  assert.ok(
-    pollerBlock.includes("getDeterministicCloseRule"),
-    "Normal path should call getDeterministicCloseRule"
-  );
-});
-
-// ─── Test 16: _managementBusy guard still at poller entry ──────────────────
-test("PnL poller still has _managementBusy guard at entry", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  const guardBlock = indexSource.slice(pollerStart, pollerStart + 200);
-  assert.ok(
-    guardBlock.includes("_managementBusy"),
-    "PnL poller should still guard with _managementBusy"
-  );
-  assert.ok(
-    guardBlock.includes("_pnlPollBusy"),
-    "PnL poller should still guard with _pnlPollBusy"
-  );
-  assert.ok(
-    !guardBlock.includes("_screeningBusy"),
-    "PnL poller should not guard on _screeningBusy"
-  );
-});
-
-test("PnL poller uses confirmTicks consecutive confirmation", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  const pollerEnd = indexSource.indexOf("}, pnlPollIntervalMs);", pollerStart);
-  const pollerBlock = indexSource.slice(pollerStart, pollerEnd + 20);
-  assert.ok(pollerBlock.includes("confirmTicks"), "poller should read confirmTicks");
-  assert.ok(pollerBlock.includes("confirmPeak(p.position, p.pnl_pct, confirmTicks)"), "poller should call confirmPeak");
-  assert.ok(pollerBlock.includes("registerExitSignal(p.position, signal, confirmTicks)"), "poller should call registerExitSignal");
-});
-
-test("PnL poller closes directly after confirmed signal", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  const pollerEnd = indexSource.indexOf("}, pnlPollIntervalMs);", pollerStart);
-  const pollerBlock = indexSource.slice(pollerStart, pollerEnd + 20);
-  assert.ok(pollerBlock.includes("closing directly"), "poller should log closing directly");
-  assert.ok(pollerBlock.includes("executeManagementActions([p], actMap, {})"), "poller should execute direct close path");
-});
-
-// ─── Test 17: No 'SL fast-path' log message in poller ──────────────────────
-test("No 'SL fast-path' log message in poller (removed)", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  const pollerEnd = indexSource.indexOf("}, pnlPollIntervalMs);", pollerStart);
-  const pollerBlock = indexSource.slice(pollerStart, pollerEnd + 20);
-  assert.ok(
-    !pollerBlock.includes("⚡ SL fast-path"),
-    "SL fast-path log message should be REMOVED"
-  );
-});
-
-// ─── Test 18: No '(screening)' PnL log tag in poller ───────────────────────
-test("No '(screening)' PnL log tag in poller (removed)", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  const pollerEnd = indexSource.indexOf("}, pnlPollIntervalMs);", pollerStart);
-  const pollerBlock = indexSource.slice(pollerStart, pollerEnd + 20);
-  assert.ok(
-    !pollerBlock.includes("(screening)"),
-    "'(screening)' PnL log tag should be REMOVED"
-  );
-});
-
-// ─── Test 19: Normal path (snapshot + exits) follows positions check ──
-test("Normal path (snapshot + exits) follows positions check", () => {
-  const posCheckIdx = indexSource.indexOf("if (!result?.positions?.length) return;");
-  assert.ok(posCheckIdx >= 0, "positions length check should exist");
-  const afterPosCheck = indexSource.slice(posCheckIdx);
-  assert.ok(
-    afterPosCheck.includes("recordPositionSnapshot(p.pool, p)"),
-    "Normal path should still call recordPositionSnapshot"
-  );
-  assert.ok(
-    afterPosCheck.includes("updatePnlAndCheckExits"),
-    "Normal path should still call updatePnlAndCheckExits"
-  );
-});
-
-// ─── Test 20: No early return between positions check and normal path ──────
-test("No early return between positions check and normal path", () => {
-  const posCheckIdx = indexSource.indexOf("if (!result?.positions?.length) return;");
-  const snapshotIdx = indexSource.indexOf("recordPositionSnapshot");
-  const between = indexSource.slice(posCheckIdx, snapshotIdx);
-  const lines = between.split("\n").filter((l) => l.trim().startsWith("return;"));
-  assert.ok(
-    lines.length <= 1,
-    `At most 1 return (positions check) between positions check and normal path — found ${lines.length}`
-  );
-});
-
-// ─── Test 21: shutdown calls flushSnapshotsToDisk ─────────────────────────
-test("shutdown calls flushSnapshotsToDisk", () => {
-  assert.ok(
-    indexSource.includes("flushSnapshotsToDisk"),
-    "index.js should import and call flushSnapshotsToDisk in shutdown"
-  );
-  const shutdownIdx = indexSource.indexOf("async function shutdown(");
-  assert.ok(shutdownIdx >= 0, "shutdown function not found");
-  const shutdownBlock = indexSource.slice(shutdownIdx, shutdownIdx + 500);
-  assert.ok(
-    shutdownBlock.includes("flushSnapshotsToDisk"),
-    "shutdown should call flushSnapshotsToDisk before process.exit"
-  );
-});
-
-// ─── Test 22: getMyPositions errors are logged (not silently swallowed) ───
-test("PnL poller logs getMyPosition errors instead of silent catch", () => {
-  const pollerStart = indexSource.indexOf("const pnlPollInterval = setInterval(async () => {");
-  // Only check the first 600 chars of the poller (the main getMyPositions call)
-  const afterPoller = indexSource.slice(pollerStart, pollerStart + 600);
-  const bareCatchCount = (afterPoller.match(/\.catch\(\(\) => null\)/g) || []).length;
-  assert.ok(
-    bareCatchCount === 0,
-    `PnL poller main getMyPositions should not have silent .catch(() => null) — found ${bareCatchCount}`
-  );
-  assert.ok(
-    afterPoller.includes("getMyPositions failed"),
-    "PnL poller should log getMyPositions failures (not silently swallow)"
-  );
-});
-// ─── Summary ──────────────────────────────────────────────────
-console.log(`\n── Results: ${passed} passed, ${failed} failed, ${passed + failed} total ──`);
-if (failed > 0) {
-  console.log("\nFailures:");
-  for (const f of failures) console.log(`  - ${f.name}: ${f.error}`);
-  process.exit(1);
-}
-console.log("✅ All index.js tests passed");
-process.exit(0);

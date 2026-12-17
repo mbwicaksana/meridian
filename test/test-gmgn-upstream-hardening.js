@@ -300,7 +300,7 @@ await test("Stage 2 failure is isolated and not cached as success", async () => 
       badInfoCalls++;
       return response("<!DOCTYPE html><html>private</html>", { status: 502, statusText: "Bad Gateway" });
     }
-    if (url.pathname === "/v1/token/info") return response(JSON.stringify({ holder_count: 1, total_fee: 1, stat: completeRiskStat }));
+    if (url.pathname === "/v1/token/info") return response(JSON.stringify({ address: url.searchParams.get('address'), holder_count: 1, total_fee: 1, stat: completeRiskStat }));
     if (url.pathname.endsWith("token_top_holders")) return response(JSON.stringify(completeHolders));
     if (url.pathname.endsWith("token_top_traders")) return response(JSON.stringify(completeTraders));
     if (url.hostname === "dlmm.datapi.meteora.ag") return response(JSON.stringify({ data: [] }));
@@ -351,7 +351,7 @@ await test("Stage 3 failure skips one token while another reaches Stage 5", asyn
       return response(JSON.stringify([{ symbol: "BAD3", address: "bad3-mint", volume: 2 }, { symbol: "GOOD3", address: "good3-mint", volume: 1 }]));
     }
     if (url.pathname === "/v1/token/info") {
-      return response(JSON.stringify({ holder_count: 1, total_fee: 1, stat: completeRiskStat }));
+      return response(JSON.stringify({ address: mint, holder_count: 1, total_fee: 1, stat: completeRiskStat }));
     }
     if (url.pathname === "/v1/market/token_top_holders" && mint === "bad3-mint") {
       return response("<html>private stage 3</html>", { status: 502, statusText: "Bad Gateway" });
@@ -409,7 +409,7 @@ await test("Stage 3 sequences holders before traders", async () => {
       return response(JSON.stringify([{ symbol: "ORDERED", address: "ordered-mint", volume: 1 }]));
     }
     if (url.pathname === "/v1/token/info") {
-      return response(JSON.stringify({ holder_count: 1, total_fee: 1, stat: completeRiskStat }));
+      return response(JSON.stringify({ address: url.searchParams.get('address'), holder_count: 1, total_fee: 1, stat: completeRiskStat }));
     }
     if (url.pathname.endsWith("token_top_holders")) {
       stage3Order.push("holders-start");
@@ -464,7 +464,7 @@ await test("Stage 3 rate limit aborts discovery instead of retrying every token"
       ]));
     }
     if (url.pathname === "/v1/token/info") {
-      return response(JSON.stringify({ holder_count: 1, total_fee: 1, stat: completeRiskStat }));
+      return response(JSON.stringify({ address: mint, holder_count: 1, total_fee: 1, stat: completeRiskStat }));
     }
     if (url.pathname.includes("token_top_")) {
       stage3Mints.push(mint);
@@ -505,7 +505,7 @@ function athMockFetch(tokenInfos) {
       return response(JSON.stringify({
         holder_count: 1,
         total_fee: 1,
-        price: t.price,
+        address: mint, price: { price: t.price },
         ath_price: t.athPrice,
         stat: completeRiskStat,
       }));
@@ -561,7 +561,7 @@ await test("ATH filter passes token at or below threshold", async () => {
   assert.equal(result.stage_counts.s2, 2, "both tokens should pass Stage 2");
 });
 
-await test("ATH filter null-skips when ath_price is missing, zero, or null", async () => {
+await test("ATH filter rejects missing, zero, or null ath_price", async () => {
   setGmgnTestConfig({ ...athBaseConfig, athFilterPct: -10 });
   globalThis.fetch = athMockFetch([
     { symbol: "NOATH", mint: "no-ath", price: 1.0, athPrice: null, volume: 1 },
@@ -569,9 +569,9 @@ await test("ATH filter null-skips when ath_price is missing, zero, or null", asy
     { symbol: "UNDEFATH", mint: "undef-ath", price: 1.0, athPrice: undefined, volume: 3 },
   ]);
   const result = await discoverGmgnPools({ limit: 3, configOverride: config.gmgn });
-  const athRejected = result.filtered_examples.filter((e) => /of ATH/.test(e.reason));
-  assert.equal(athRejected.length, 0, "tokens with missing/zero/null ath_price must not be ATH-filtered");
-  assert.equal(result.stage_counts.s2, 3);
+  const athRejected = result.filtered_examples.filter((e) => /ATH evidence unavailable/.test(e.reason));
+  assert.equal(athRejected.length, 3);
+  assert.equal(result.stage_counts.s2, 0);
 });
 
 await test("ATH filter disabled (null) always passes regardless of price vs ATH", async () => {
@@ -615,7 +615,7 @@ await test("unavailable holders JSON cannot become an empty passing risk list", 
   globalThis.fetch = async input => {
     const url = new URL(input);
     if (url.pathname.endsWith("/rank")) return response(JSON.stringify([{ address: "missing-risk", volume: 1 }]));
-    if (url.pathname.endsWith("/info")) return response(JSON.stringify({ holder_count: 1, total_fee: 1, stat: completeRiskStat }));
+    if (url.pathname.endsWith("/info")) return response(JSON.stringify({ address: 'missing-risk', holder_count: 1, total_fee: 1, stat: completeRiskStat }));
     if (url.pathname.endsWith("token_top_holders")) return response(JSON.stringify({ data: null }));
     if (url.pathname.endsWith("token_top_traders")) return response(JSON.stringify(completeTraders));
     assert.fail("missing risk must not reach pool discovery");
@@ -647,7 +647,7 @@ await test("missing, null, and nonfinite token risk metrics fail closed while au
         if (variant.kind === "missing") delete stat[variant.field];
         else stat[variant.field] = variant.value;
       }
-      return response(JSON.stringify({ holder_count: 1, total_fee: 0, stat }));
+      return response(JSON.stringify({ address: mint, holder_count: 1, total_fee: 0, stat }));
     }
     if (url.pathname.endsWith("token_top_holders")) return response(JSON.stringify(completeHolders));
     if (url.pathname.endsWith("token_top_traders")) return response(JSON.stringify(completeTraders));

@@ -772,7 +772,8 @@ await test("dlmm.js retries expired blockhash errors only outside close submissi
   assert.ok(src.includes("function isExpiredBlockhashError(error)"), "dlmm.js should define expired blockhash classifier");
   assert.ok(src.includes('message.includes("block height exceeded")'), "classifier should detect block height exceeded");
   assert.ok(src.includes('message.includes("blockhash not found")'), "classifier should detect blockhash not found");
-  assert.ok(src.includes("const isRetryable = is429 || message.includes(\"timeout\") || isExpiredBlockhashError(error);"), "sendAndConfirmTransactionWithRetry should retry expired blockhash errors");
+  assert.ok(!src.includes('sendAndConfirmTransactionWithRetry('), 'a timeout must not automatically re-sign claims or closes');
+  assert.ok(src.includes('classifyExpiredUnlandedDeployEvidence('), 'deploy replacements require absence evidence');
   assert.ok(!src.includes("const retryable = isRetryableCloseError(result.error || \"\");"), "closePosition must not retry ambiguous submissions");
 });
 

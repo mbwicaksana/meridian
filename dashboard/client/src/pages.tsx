@@ -250,7 +250,7 @@ export function PerformancePage() {
         <Metric label="Closed trades" value={number(find(summary, "total"), 0)} />
         <Metric label="Snapshot coverage" value={pct(find(summary, "snapshot_coverage_pct"))} />
       </div>
-      <Panel title="Cumulative P&L" kicker="All time · USD">
+      <Panel title="Cumulative P&L" kicker="All time · USD · WIB (UTC+7)">
         {rows.length ? <Chart option={option} ariaLabel="Cumulative realized return chart" /> : <EmptyState title="No performance series yet" />}
       </Panel>
       <PerformanceCalendar />

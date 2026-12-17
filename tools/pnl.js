@@ -164,7 +164,7 @@ function computeEffectiveTtlMs(flat, baseTtlSec, dynEnabled, dynMinSec, dynMoveT
 async function fetchDlmmPnlResult(poolAddress, walletAddress) {
   const url = `${METEORA_PNL}/${poolAddress}/pnl?user=${walletAddress}&status=open&pageSize=100&page=1`;
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
     if (!res.ok) {
       log("pnl_api", `HTTP ${res.status} for pool ${poolAddress.slice(0, 8)}`);
       return { ok: false, byPosition: null, error_code: `http_${res.status}` };
@@ -197,7 +197,7 @@ async function getJupiterPrices(mints) {
   try {
     const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, {
       headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(5_000),
     });
     if (!res.ok) throw new Error(`Jupiter ${res.status}`);
     const assets = await res.json();
@@ -267,7 +267,7 @@ async function getLatestSig(conn, addr) {
   }
 }
 
-async function getMeteoraData(conn, walletAddress, flat) {
+export async function getMeteoraData(conn, walletAddress, flat) {
   const baseTtlSec = Math.max(0, Number(config.pnl?.depositCacheTtlSec ?? 60));
   const dynEnabled = config.pnl?.dynamicCacheTtlEnabled ?? true;
   const dynMinSec = Math.max(0, Number(config.pnl?.dynamicCacheTtlMinSec ?? 15));
@@ -288,7 +288,13 @@ async function getMeteoraData(conn, walletAddress, flat) {
       sigByPosition[addr] = await getLatestSig(conn, addr);
     }));
 
-    const ageOk = cached && Date.now() - cached.at < ttlMs;
+    // A newly created position can precede the indexer's first deposit. No
+    // subsequent signature is needed for that deposit to become visible.
+    const cacheLifetime = rows => positionAddrs.every(addr => {
+      const total = rows?.[addr]?.allTimeDeposits?.total;
+      return safeNum(total?.usd) > 0 && (!config.management.solMode || safeNum(total?.sol) > 0);
+    }) ? ttlMs : Math.min(ttlMs, 2_000);
+    const ageOk = cached && Date.now() - cached.at < cacheLifetime(cached.byPosition);
     // sigsMatch only when all sigs are non-undefined (fetch succeeded) and equal cached
     const sigsFetchOk = positionAddrs.every((a) => sigByPosition[a] !== undefined);
     const sigsMatch = cached && sigsFetchOk && positionAddrs.every((a) => cached.sigByPosition?.[a] === sigByPosition[a]);
@@ -303,7 +309,13 @@ async function getMeteoraData(conn, walletAddress, flat) {
       const refreshState = _meteoraRefresh.get(pool) ?? { inFlight: null, inFlightKind: null, lastAttemptAt: 0, lastSuccessAt: 0 };
       let fetched;
       if (refreshState.inFlight) {
-        fetched = { ok: false, error_code: "refresh_in_flight" };
+        // Join the owner, which alone publishes the new generation. Never
+        // stamp another scan's signature set onto an older response.
+        await refreshState.inFlight;
+        entry = _meteoraCache.get(pool);
+        data = entry?.byPosition ?? {};
+        authorityValid = !!entry && entry !== cached && sigsFetchOk &&
+          positionAddrs.every(a => entry.sigByPosition?.[a] === sigByPosition[a]);
       } else {
         refreshState.inFlightKind = "ordinary";
         refreshState.inFlight = fetchDlmmPnlResult(pool, walletAddress);
@@ -315,13 +327,13 @@ async function getMeteoraData(conn, walletAddress, flat) {
           refreshState.inFlightKind = null;
         }
       }
-      if (fetched.ok) {
+      if (fetched?.ok) {
         entry = { at: Date.now(), generation: ++_meteoraGeneration, fetchKind: "fresh_fetch", byPosition: fetched.byPosition, sigByPosition };
         _meteoraCache.set(pool, entry);
         data = fetched.byPosition;
         cacheStatus = "fresh_fetch";
         authorityValid = true;
-      } else {
+      } else if (fetched) {
         data = cached?.byPosition ?? {};
         entry = cached ?? null;
         cacheStatus = cached ? "cache_hit" : null;
@@ -336,7 +348,7 @@ async function getMeteoraData(conn, walletAddress, flat) {
         reported_pnl_observed_at: entry ? new Date(entry.at).toISOString() : null,
         reported_pnl_cache_status: cacheStatus,
         reported_pnl_cache_age_ms: entry ? Math.max(0, now - entry.at) : null,
-        reported_pnl_cache_ttl_ms: ttlMs,
+        reported_pnl_cache_ttl_ms: cacheLifetime(data),
         reported_pnl_source: "meteora_pnl_api",
         reported_pnl_generation: entry?.generation ?? null,
         reported_pnl_authority_valid: authorityValid,
@@ -458,9 +470,7 @@ export function buildPosition(f, prices, solUsd, meteora, solMode, provenance = 
   // true so the SL fail-safe in state.js still runs.
   const depositsMissing = (solMode ? depositsSol : depositsUsd) <= 0;
 
-  // v2.9.2: depositsMissing fallback — compute a price-proxy PnL from
-  // deploy-time token price vs current token price, so TP/trailing can
-  // evaluate during the depositsMissing window.
+  // Token appreciation is diagnostic only. It is not the LP's return.
   const tracked = getTrackedPosition(f.position);
   const ageFromState = tracked?.deployed_at
     ? Math.floor((Date.now() - new Date(tracked.deployed_at).getTime()) / 60000)
@@ -474,8 +484,6 @@ export function buildPosition(f, prices, solUsd, meteora, solMode, provenance = 
   const fallbackFloor = Number(config.pnl?.depositsMissingFallbackFloorPct ?? 0);
   if (depositsMissing && fallbackEnabled && ageMinutes != null && ageMinutes <= fallbackMaxAge) {
     const deployPx = maybeNum(tracked?.deploy_price_x_usd);
-    const deploySol = maybeNum(tracked?.deploy_sol_usd);
-    // Prefer token-price-based fallback (most accurate for single-side SOL deploy)
     if (deployPx != null && deployPx > 0 && priceX > 0) {
       fallbackPnl = ((priceX - deployPx) / deployPx) * 100;
       if (fallbackPnl < fallbackFloor) fallbackPnl = fallbackFloor;
@@ -483,18 +491,12 @@ export function buildPosition(f, prices, solUsd, meteora, solMode, provenance = 
     }
   }
 
-  const pnlUsd = depositsMissing ? 0 : balancesUsd + withdrawUsd + claimableUsd + claimedUsd - depositsUsd;
-  const pnlSol = depositsMissing ? 0 : balancesSol + withdrawSol + claimableSol + claimedSol - depositsSol;
+  const pnlUsd = depositsUsd > 0 ? balancesUsd + withdrawUsd + claimableUsd + claimedUsd - depositsUsd : 0;
+  const pnlSol = depositsSol > 0 ? balancesSol + withdrawSol + claimableSol + claimedSol - depositsSol : 0;
   const pctUsd = depositsMissing ? 0 : depositsUsd > 0 ? (pnlUsd / depositsUsd) * 100 : null;
   const pctSol = depositsMissing ? 0 : depositsSol > 0 ? (pnlSol / depositsSol) * 100 : null;
 
-  let ourPct = solMode ? pctSol : pctUsd;
-  // When fallback is active, use the fallback PnL as ourPct so SL/TP/trailing
-  // can act on it. depositsMissing stays true for provenance, but
-  // pnlPctSuspicious is set to false so exits are not suppressed.
-  if (fallbackPnl != null) {
-    ourPct = fallbackPnl;
-  }
+  const ourPct = solMode ? pctSol : pctUsd;
 
   // pnl_pct_diff is the gap vs Meteora's precomputed pct — kept ONLY as a
   // logged diagnostic. It's NOT used to gate exits: Meteora's pct comes from
@@ -510,9 +512,7 @@ export function buildPosition(f, prices, solUsd, meteora, solMode, provenance = 
   //  - missing Meteora deposits → 0 cost basis → garbage pnl / inflated value
   const holdsTokenX = xHuman > 0 || feeXHuman > 0;
   const priceMissing = !(solPrice > 0) || (holdsTokenX && !!f.baseMint && !(priceX > 0));
-  // v2.9.2: when fallback PnL is active, the tick is NOT suspicious even
-  // though depositsMissing is true — we have a price-proxy PnL to act on.
-  const pnlPctSuspicious = priceMissing || (depositsMissing && fallbackPnl == null);
+  const pnlPctSuspicious = priceMissing || depositsMissing;
   if (pnlPctSuspicious) {
     log("pnl_warn", `${f.position.slice(0, 8)} suspicious tick — priceMissing=${priceMissing} depositsMissing=${depositsMissing} (solUsd=${solUsd}, priceX=${priceX})`);
   }
@@ -520,7 +520,8 @@ export function buildPosition(f, prices, solUsd, meteora, solMode, provenance = 
   // v2.9.2: Bin-jump spike filter — detect when derived PnL jumps > threshold
   // while token price barely changed. Such spikes are bin-driven (not real
   // value changes) and should not trigger positive exits until confirmed.
-  const spikeResult = detectBinSpike(f.position, ourPct ?? 0, priceX, config.pnl);
+  const spikeResult = pnlPctSuspicious ? { spikeActive: false, confirmCount: 0, isSpike: false }
+    : detectBinSpike(f.position, ourPct ?? 0, priceX, config.pnl);
 
   const inRange = f.active != null && f.lower != null && f.upper != null
     ? f.active >= f.lower && f.active <= f.upper
@@ -549,13 +550,16 @@ export function buildPosition(f, prices, solUsd, meteora, solMode, provenance = 
     sol_value_usd:           solValueUsd,
     collected_fees_usd:      round(solMode ? claimedSol : claimedUsd),
     collected_fees_true_usd: round(claimedUsd),
-    pnl_usd:                 round(solMode ? pnlSol : pnlUsd),
-    pnl_true_usd:            round(pnlUsd),
+    pnl_usd:                 depositsMissing ? null : round(solMode ? pnlSol : pnlUsd),
+    pnl_true_usd:            depositsUsd > 0 && !priceMissing ? round(pnlUsd) : null,
+    pnl_sol:                 depositsSol > 0 && !priceMissing ? round(pnlSol) : null,
+    pnl_currency:            solMode ? "SOL" : "USD",
     pnl_pct:                 round(ourPct, 2),
     pnl_pct_derived:         round(ourPct, 2),
     pnl_pct_diff:            pnlPctDiff != null ? round(pnlPctDiff, 2) : null,
     pnl_pct_suspicious:      !!pnlPctSuspicious,
     pnl_fallback:            pnlFallbackTag,
+    price_proxy_pct:         fallbackPnl,
     bin_driven_spike:        spikeResult.spikeActive,
     bin_spike_confirm_count: spikeResult.confirmCount,
     bin_spike_detected:      spikeResult.isSpike,

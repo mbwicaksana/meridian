@@ -8,9 +8,10 @@ for t in rows:
  d=json.loads((root/'trade-history'/t['json_file']).read_text())['deploy']
  t['step']=d.get('bin_step');t['width']=d['bin_range']['bins_below'];t['ticks']=0;t['below']=0;t['above']=0;t['min_margin']=None;t['last']=None
 by={t['position']:t for t in rows}
-for f in sorted((root/'logs').glob('snapshots-*.jsonl')):
+from snapshot_logs import snapshot_files, open_snapshot
+for f in snapshot_files(root/'logs'):
  if f.name<'snapshots-2026-11-05.jsonl':continue
- for line in f.open():
+ for line in open_snapshot(f):
   try:x=json.loads(line)
   except ValueError:continue
   t=by.get(x.get('position'))

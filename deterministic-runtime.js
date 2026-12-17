@@ -6,7 +6,7 @@ import { log } from "./logger.js";
 
 export async function executeDeterministicCycle(options, execute = executeTool) {
   const selected = selectDeterministicCandidate({ candidates: options.candidates,
-    settings: { screening: config.screening, strategy: config.strategy }, opportunity: options.opportunity });
+    settings: { screening: config.screening, strategy: config.strategy, gmgn: { athFilterPct: config.gmgn?.athFilterPct } }, opportunity: options.opportunity });
   if (config.screening.feeActiveTvlPriorityEnabled) {
     log("screening", JSON.stringify({ event: "POOL_ENTRY_SELECTION", policy: selected.policy, selected: selected.selected_pool,
       ranked: selected.ranked.map(({pool, fee}) => ({pool, fee_active_tvl_ratio: fee, preferred: !!feePriority(fee, config.screening)})),

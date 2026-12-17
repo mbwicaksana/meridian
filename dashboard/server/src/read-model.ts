@@ -102,6 +102,11 @@ export class TradeReadModel {
       this.db.prepare("DELETE FROM trades").run();
       for (const trade of trades) {
         if (typeof trade.position !== "string" || typeof trade.json_file !== "string") continue;
+        // Keep immutable records and their cent-rounded compatibility fields.
+        // Both SQL aggregates and per-day JSON read the same precise settlement.
+        const settled = trade.settlement_status === 'authoritative' && trade.settlement_source === 'meteora_closed_api';
+        if (settled && Number.isFinite(trade.settled_pnl_usd)) trade.pnl_usd = trade.settled_pnl_usd;
+        if (settled && Number.isFinite(trade.settled_pnl_pct)) trade.pnl_pct = trade.settled_pnl_pct;
         insert.run({
           position: trade.position, pair: trade.pair ?? null, pool: trade.pool ?? null,
           deployed_at: trade.deployed_at ?? null, recorded_at: trade.recorded_at ?? null,
@@ -212,9 +217,9 @@ export class TradeReadModel {
       FROM trades`).get() as { total: number; wins: number; losses: number; net_pnl_usd: number; avg_pnl_pct: number; snapshots: number };
     const outcomes = this.db.prepare(`SELECT coalesce(outcome_code, 'UNKNOWN') AS outcome, count(*) AS count
       FROM trades GROUP BY outcome_code ORDER BY count DESC`).all() as Array<{ outcome: string; count: number }>;
-    const daily = this.db.prepare(`SELECT substr(recorded_at, 1, 10) AS date,
-      round(coalesce(sum(pnl_usd), 0), 4) AS pnl_usd, count(*) AS trades
-      FROM trades WHERE recorded_at IS NOT NULL GROUP BY substr(recorded_at, 1, 10) ORDER BY date`).all() as Array<{ date: string; pnl_usd: number; trades: number }>;
+    const daily = this.db.prepare(`SELECT strftime('%Y-%m-%d', recorded_at, @offset) AS date,
+      coalesce(sum(pnl_usd), 0) AS pnl_usd, count(*) AS trades
+      FROM trades WHERE recorded_at IS NOT NULL GROUP BY date ORDER BY date`).all({ offset: WIB_MODIFIER }) as Array<{ date: string; pnl_usd: number; trades: number }>;
     let cumulative = 0;
     return {
       total: totals.total,
@@ -238,7 +243,7 @@ export class TradeReadModel {
     this.ensureFresh();
     const rows = this.db.prepare(`SELECT
         strftime('%Y-%m-%d', recorded_at, @offset) AS date,
-        round(coalesce(sum(pnl_usd), 0), 4) AS pnl_usd,
+        coalesce(sum(pnl_usd), 0) AS pnl_usd,
         round(avg(pnl_pct), 4) AS pnl_pct_avg,
         count(*) AS trades,
         sum(CASE WHEN pnl_usd > 0 THEN 1 ELSE 0 END) AS wins,
@@ -255,7 +260,7 @@ export class TradeReadModel {
       active_days: sum.active_days + 1,
     }), { pnl_usd: 0, trades: 0, wins: 0, losses: 0, active_days: 0 });
     return { month, timezone: WIB_LABEL, offset_minutes: WIB_OFFSET_MINUTES, days: rows,
-      totals: { ...totals, pnl_usd: Number(totals.pnl_usd.toFixed(4)) } };
+      totals };
   }
 
   /** Every close in one local day, newest first, for the calendar day panel. */
@@ -271,7 +276,7 @@ export class TradeReadModel {
     const pctAvg = pct.length ? pct.reduce((a, b) => a + b, 0) / pct.length : null;
     return { date, timezone: WIB_LABEL, items, total: items.length,
       // Wins and losses count USD outcomes, matching `performance()` and `calendar()`.
-      summary: { pnl_usd: Number(pnl.toFixed(4)), pnl_pct_avg: pctAvg == null ? null : Number(pctAvg.toFixed(4)),
+      summary: { pnl_usd: pnl, pnl_pct_avg: pctAvg == null ? null : Number(pctAvg.toFixed(4)),
         trades: items.length, wins: usd.filter((value) => value > 0).length, losses: usd.filter((value) => value < 0).length } };
   }
 

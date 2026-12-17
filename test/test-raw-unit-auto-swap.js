@@ -108,7 +108,9 @@ const dustResult = await swapBaseToSolWithRetry(MANLET_MINT, "dust", {
 assert.equal(swapsForDust, 0);
 assert.equal(dustResult.terminal, true);
 assert.equal(dustResult.success, false);
-assert.equal(dustResult.error, "token_balance_below_atomic_buffer");
+assert.equal(dustResult.reason, "token_balance_below_atomic_buffer");
+assert.equal(dustResult.skipped, true);
+assert.equal(dustResult.error, undefined);
 
 let exhaustedReads = 0;
 const exhaustedResult = await swapBaseToSolWithRetry(MANLET_MINT, "exhausted", {
@@ -134,7 +136,8 @@ const missingSignatureResult = await swapBaseToSolWithRetry(MANLET_MINT, "missin
     return { success: true };
   },
 });
-assert.equal(missingSignatureAttempts, 2);
+assert.equal(missingSignatureAttempts, 1);
+assert.equal(missingSignatureResult.ambiguous, true);
 assert.equal(missingSignatureResult.success, false);
 assert.equal(missingSignatureResult.tx, undefined);
 assert.equal(missingSignatureResult.error, "missing transaction signature");

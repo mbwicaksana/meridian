@@ -45,10 +45,12 @@ export function getPrimaryRpcConnection() {
   return connectionFor(process.env.RPC_URL);
 }
 
-// web3 otherwise retries HTTP 429 internally, bypassing the per-send flip guards.
-export function getFlipRpcConnection() {
+// web3 otherwise retries 429 internally, bypassing per-send lifecycle guards.
+export function getWriteRpcConnection() {
   return connectionFor(process.env.RPC_URL, "confirmed", true);
 }
+
+export const getFlipRpcConnection = getWriteRpcConnection;
 
 export function getFallbackRpcConnection() {
   const endpoint = String(process.env.RPC_URL_FALLBACK || "").trim();

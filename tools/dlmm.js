@@ -1,4 +1,7 @@
-import { sendFreshCloseTransaction } from "../close-transaction.js";
+import { canCloseAtomically, sendFreshCloseTransaction } from "../close-transaction.js";
+import { walletWriter } from "../wallet-write.js";
+import { tokenEntryBlock } from '../token-entry-risk.js';
+import { getRiskFlags } from './okx.js';
 import { reanchorDeployRetryRange } from "../deploy-retry-range.js";
 import {
   Keypair,
@@ -8,13 +11,12 @@ import {
   Transaction,
   TransactionInstruction,
   VersionedTransaction,
-  sendAndConfirmTransaction,
 } from "@solana/web3.js";
 import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import BN from "bn.js";
 import bs58 from "bs58";
-import { config, reloadManagementConfig, MIN_SAFE_BINS_BELOW } from "../config.js";
+import { config, reloadManagementConfig, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW } from "../config.js";
 import {
   buildBaseMintExposureTelemetry,
   normalizeMeteoraTokenAgeEvidence,
@@ -62,6 +64,7 @@ import {
 import {
   LESSONS_FILE,
   beginPerformancePending,
+  journalCloseSignature,
   listPerformancePending,
   recordPerformance,
   resolvePerformancePendingFailure,
@@ -89,7 +92,7 @@ import {
   selectDeployPriorityFeeMicroLamports,
   withDeployRpcTimeout,
 } from "../deploy-transaction-reliability.js";
-import { getFallbackRpcConnection, getFlipRpcConnection, getPrimaryRpcConnection, getProgramAccountsScalable, rpcRead, classifyRpcReadError, isRateLimitQuotaError } from "./rpc.js";
+import { getFallbackRpcConnection, getFlipRpcConnection, getWriteRpcConnection, getPrimaryRpcConnection, getProgramAccountsScalable, rpcRead, classifyRpcReadError, isRateLimitQuotaError } from "./rpc.js";
 import { rpcUsageContext } from "./rpc-usage.js";
 
 // ─── Lazy SDK loader ───────────────────────────────────────────
@@ -149,7 +152,7 @@ export async function monitorFlip(options){
   // Manual and reconciled closes also have durable markers, even outside the poller's lock.
   return rpcUsageContext.run('flip_live', () => runFlip({
     ...options, rpc: getFlipRpcConnection(), wallet: getWallet(), reserve: config.management.gasReserve,
-    canSubmit: () => !positionRecoveryAccountingConflict(options.p.position),
+    canSubmit: () => !walletWriter.busy && !positionRecoveryAccountingConflict(options.p.position),
   }));
 }
 
@@ -328,6 +331,8 @@ export function buildCloseSettlementTelemetry({
   return {
     trigger_pnl_pct: firstPresentNumber(triggerSnapshot?.trigger_pnl_pct),
     trigger_pnl_usd: firstPresentNumber(triggerSnapshot?.trigger_pnl_usd),
+    trigger_pnl_sol: firstPresentNumber(triggerSnapshot?.trigger_pnl_sol),
+    trigger_pnl_currency: firstPresentText(triggerSnapshot?.trigger_pnl_currency),
     trigger_id: firstPresentText(triggerSnapshot?.trigger_id),
     trigger_time: firstPresentText(triggerSnapshot?.trigger_ts, triggerSnapshot?.trigger_source_observed_at),
     trigger_observation_id: firstPresentText(triggerSnapshot?.trigger_observation_id, triggerSnapshot?.trigger_source_observation_id),
@@ -373,7 +378,7 @@ export function normalizeDlmmCloseSummary({
   const getFallbackFeesUsd = () => {
     const claimedFeesUsd = tracked?.total_fees_claimed_usd;
     const cachedUnclaimedTrueUsd = cachedCloseSnapshot?.unclaimed_fees_true_usd;
-    const cachedUnclaimedUsd = cachedCloseSnapshot?.unclaimed_fees_usd;
+    const cachedUnclaimedUsd = cachedCloseSnapshot?.pnl_currency === 'SOL' ? null : cachedCloseSnapshot?.unclaimed_fees_usd;
 
     if (!isMissingNumber(claimedFeesUsd) && !isMissingNumber(cachedUnclaimedTrueUsd)) {
       return claimedFeesUsd + cachedUnclaimedTrueUsd;
@@ -388,7 +393,7 @@ export function normalizeDlmmCloseSummary({
   };
 
   // An authoritative summary must not silently supplement missing amounts from cache.
-  const normalizedPnlUsd = closedApiSupplied ? firstPresentNumber(pnlUsd) : firstPresentNumber(pnlUsd, cachedCloseSnapshot?.pnl_true_usd, cachedCloseSnapshot?.pnl_usd);
+  const normalizedPnlUsd = closedApiSupplied ? firstPresentNumber(pnlUsd) : firstPresentNumber(pnlUsd, cachedCloseSnapshot?.pnl_true_usd, cachedCloseSnapshot?.pnl_currency === 'SOL' ? null : cachedCloseSnapshot?.pnl_usd);
   const normalizedPnlPct = closedApiSupplied ? firstPresentNumber(pnlPct) : firstPresentNumber(pnlPct, cachedCloseSnapshot?.pnl_pct);
   const effectiveCachedFallbackUsed = cachedFallbackUsed || (!closedApiSupplied && (
     isMissingNumber(pnlUsd) && isMissingNumber(pnlPct) &&
@@ -407,14 +412,14 @@ export function normalizeDlmmCloseSummary({
     minutes_held: firstPresentNumber(minutesHeld, getTrackedMinutesHeld()),
     close_reason: firstPresentText(reason, "agent decision"),
     initial_value_usd: closedApiSupplied ? firstPresentNumber(initialValueUsd) : firstPresentNumber(initialValueUsd, tracked?.initial_value_usd),
-    final_value_usd: closedApiSupplied ? firstPresentNumber(finalValueUsd) : firstPresentNumber(finalValueUsd, cachedCloseSnapshot?.total_value_true_usd, cachedCloseSnapshot?.total_value_usd),
+    final_value_usd: closedApiSupplied ? firstPresentNumber(finalValueUsd) : firstPresentNumber(finalValueUsd, cachedCloseSnapshot?.total_value_true_usd, cachedCloseSnapshot?.pnl_currency === 'SOL' ? null : cachedCloseSnapshot?.total_value_usd),
     tracked_deployed_at: tracked?.deployed_at ?? null,
     tracked_total_fees_claimed_usd: firstPresentNumber(tracked?.total_fees_claimed_usd),
     cached_pool_name: firstPresentText(cachedCloseSnapshot?.pair),
-    cached_pnl_usd: firstPresentNumber(cachedCloseSnapshot?.pnl_true_usd, cachedCloseSnapshot?.pnl_usd),
+    cached_pnl_usd: firstPresentNumber(cachedCloseSnapshot?.pnl_true_usd, cachedCloseSnapshot?.pnl_currency === 'SOL' ? null : cachedCloseSnapshot?.pnl_usd),
     cached_pnl_pct: firstPresentNumber(cachedCloseSnapshot?.pnl_pct),
     cached_unclaimed_fees_true_usd: firstPresentNumber(cachedCloseSnapshot?.unclaimed_fees_true_usd),
-    cached_unclaimed_fees_usd: firstPresentNumber(cachedCloseSnapshot?.unclaimed_fees_usd),
+    cached_unclaimed_fees_usd: firstPresentNumber(cachedCloseSnapshot?.unclaimed_fees_true_usd, cachedCloseSnapshot?.pnl_currency === 'SOL' ? null : cachedCloseSnapshot?.unclaimed_fees_usd),
     trigger_snapshot: triggerSnapshot,
     trigger_reason: firstPresentText(triggerSnapshot?.trigger_reason, reason),
     ...buildCloseSettlementTelemetry({
@@ -755,7 +760,7 @@ async function readCloseSettlement({ tracked, walletAddress, poolAddress, positi
   if (settlement?.status === "authoritative") return { ...settlement, initialUsd: settlement.initialValueUsd, closedApiSupplied: true, cachedFallbackUsed: false };
   // Display-only fallback. Neither cache nor trigger data can fill authoritative components.
   return {
-    pnlUsd: firstPresentNumber(cachedCloseSnapshot?.pnl_true_usd, cachedCloseSnapshot?.pnl_usd),
+    pnlUsd: firstPresentNumber(cachedCloseSnapshot?.pnl_true_usd, cachedCloseSnapshot?.pnl_currency === 'SOL' ? null : cachedCloseSnapshot?.pnl_usd),
     pnlPct: firstPresentNumber(cachedCloseSnapshot?.pnl_pct),
     initialUsd: firstPresentNumber(tracked?.initial_value_usd),
     finalValueUsd: firstPresentNumber(cachedCloseSnapshot?.total_value_true_usd),
@@ -852,7 +857,7 @@ async function reconcilePendingCloseAccountingInner({
 } = {}) {
   let markers;
   try {
-    markers = listPending();
+    markers = listPending().filter(marker => !walletWriter.closing(marker.position));
   } catch (error) {
     log("reconciliation_error", `PENDING_CLOSE_RECONCILIATION_FAILED outcome=metadata_invalid reason=${String(error.message).slice(0, 160)}`);
     return { success: false, accounting_status: "invalid", outcomes: [] };
@@ -865,7 +870,7 @@ async function reconcilePendingCloseAccountingInner({
     const tracked = getTracked(marker.position);
     const identity = trackedPositionIdentity(tracked);
     let exactVerifiedAt = null;
-    const validateCurrent = () => !signal?.aborted &&
+    const validateCurrent = () => !signal?.aborted && !walletWriter.closing(marker.position) &&
       trackedPositionIdentity(getTracked(marker.position)) === identity &&
       !_positionDiscovery.get(runtimeWallet)?.has(marker.position) &&
       exactVerifiedAt != null && Date.now() - exactVerifiedAt <= 30_000;
@@ -884,6 +889,15 @@ async function reconcilePendingCloseAccountingInner({
       continue;
     }
     if (scan.positions.some((position) => position.position === marker.position)) {
+      if (marker.close_evidence?.transactions?.length && !tracked.closed && !walletWriter.closing(marker.position)) {
+        const evidence = marker.close_evidence;
+        const same = ['position','owner_wallet','pool','deployed_at','lifecycle_generation','exposure_attempt_id']
+          .every(key => (tracked[key] ?? null) === (evidence[key] ?? null));
+        if (same && await releaseUnlandedClose(marker, tracked, signal).catch(() => false)) {
+          outcomes.push({ ...outcome, outcome: 'released_failed_close', retryable: true });
+          continue;
+        }
+      }
       outcomes.push({ ...outcome, outcome: "still_open", retryable: true });
       continue;
     }
@@ -997,32 +1011,6 @@ async function queueWalletPositionsFetch(task) {
   return run;
 }
 
-async function sendAndConfirmTransactionWithRetry(connection, transaction, signers, maxRetries = 3, beforeAttempt = null) {
-  let lastError;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const conn = attempt === 0 ? connection : (getFallbackConnection() || connection);
-    try {
-      if (beforeAttempt) await beforeAttempt();
-      return await sendAndConfirmTransaction(conn, transaction, signers);
-    } catch (error) {
-      lastError = error;
-      const message = String(error?.message || "").toLowerCase();
-      const is429 = message.includes("429") || message.includes("too many requests") || message.includes("rate limit");
-      const isRetryable = is429 || message.includes("timeout") || isExpiredBlockhashError(error);
-      
-      if (!isRetryable || attempt === maxRetries - 1) {
-        throw error;
-      }
-      
-      const delayMs = is429 ? 3000 * (attempt + 1) : isExpiredBlockhashError(error) ? 500 : 1000 * (attempt + 1);
-      const kind = isExpiredBlockhashError(error) ? "expired blockhash" : "RPC error";
-      log("rpc_retry", `${kind} (attempt ${attempt + 1}/${maxRetries}): ${error.message} — retrying in ${delayMs}ms${getFallbackConnection() ? " [fallback RPC]" : ""}`);
-      await sleep(delayMs);
-    }
-  }
-  throw lastError;
-}
-
 function isExpiredBlockhashError(error) {
   const message = String(error?.message || error || "").toLowerCase();
   return message.includes("block height exceeded") ||
@@ -1037,6 +1025,31 @@ export function closeSignatureFromError(error) {
   const message = String(error?.message || error || "");
   const match = message.match(/\bSignature\s+([1-9A-HJ-NP-Za-km-z]{64,88})\s+has expired\b/i);
   return match?.[1] ?? null;
+}
+
+async function releaseUnlandedClose(marker, tracked, signal) {
+  const txs = marker.close_evidence.transactions;
+  if (!Array.isArray(txs) || !txs.length || txs.length > 64 || txs.some(tx =>
+      !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(tx?.signature) || !Number.isSafeInteger(tx.expiry) || tx.expiry <= 0 ||
+      !['claim','withdraw'].includes(tx.phase))) return false;
+  const rpc = getConnection();
+  const read = fn => boundedRecoveryRead(fn, {signal, timeoutMs:5000});
+  const height = await read(() => rpc.getBlockHeight('finalized'));
+  if (!Number.isSafeInteger(height) || txs.some(tx => height <= tx.expiry + 32)) return false;
+  const statuses = await read(() => rpc.getSignatureStatuses(txs.map(tx => tx.signature), {searchTransactionHistory:true}));
+  if (statuses?.value?.length !== txs.length) return false;
+  for (const [i,tx] of txs.entries()) {
+    const status = statuses.value[i];
+    if (status === null) {
+      const transaction = await read(() => rpc.getTransaction(tx.signature, {commitment:'finalized',maxSupportedTransactionVersion:0}));
+      if (transaction !== null) return false;
+    } else if (status?.confirmationStatus !== 'finalized' || status.err === undefined ||
+        (tx.phase === 'withdraw' && status.err === null)) return false;
+  }
+  const exact = await verifyTrackedPosition(marker.position, tracked);
+  if (!exact.verified || exact.closed !== false || walletWriter.closing(marker.position) || signal?.aborted ||
+      trackedPositionIdentity(getTrackedPosition(marker.position)) !== trackedPositionIdentity(tracked)) return false;
+  return resolvePerformancePendingFailure(marker.position, marker.close_attempt_id)?.resolved === true;
 }
 
 export function evaluateCloseRetryReconciliation(scan, positionAddress) {
@@ -1089,7 +1102,8 @@ export async function reconcileAmbiguousCloseSubmission({
   expiredSignatures = [],
   getSignatureStatus = async (txSignature) => {
     const response = await getConnection().getSignatureStatuses([txSignature], { searchTransactionHistory: true });
-    return response?.value?.[0] ?? null;
+    if (!Array.isArray(response?.value) || response.value.length !== 1 || response.value[0] === undefined) throw Error('Malformed signature evidence');
+    return response.value[0];
   },
   getTransaction = (txSignature) => getConnection().getTransaction(txSignature, {
     commitment: "finalized",
@@ -1261,7 +1275,7 @@ const _positionDiscovery = new Map();
 const _positionProtection = new Map();
 const _positionProtectionInflight = new Map();
 
-function trackedPositionIdentity(tracked) {
+export function trackedPositionIdentity(tracked) {
   return JSON.stringify([tracked?.position, tracked?.owner_wallet, tracked?.pool, tracked?.deployed_at,
     tracked?.lifecycle_generation ?? null, tracked?.exposure_attempt_id ?? null,
     tracked?.bin_range?.min ?? null, tracked?.bin_range?.max ?? null]);
@@ -1382,6 +1396,7 @@ export function verifyTrackedPosition(position, tracked, {
   const key = `${position}:${walletAddress}:${identity}:${tracked?.closed === true}`;
   if (_exactPositionInflight.has(key)) return _exactPositionInflight.get(key);
   if (_exactPositionInflight.size >= 20) return Promise.resolve({ verified: false, reason: "verification_capacity" });
+  let stage = 'identity', attempts = 0;
   const operation = Promise.resolve().then(async () => {
     connection ??= getConnection();
     if (!tracked || tracked.position !== position || !tracked.pool || !walletAddress ||
@@ -1389,17 +1404,35 @@ export function verifyTrackedPosition(position, tracked, {
         !Number.isFinite(Date.parse(tracked.deployed_at)) ||
         trackedPositionIdentity(getTracked(position)) !== identity) return { verified: false, reason: "identity_conflict" };
     const startedAt = Date.now();
+    const read = async (name, request) => {
+      stage = name;
+      for (attempts = 1; ; attempts++) {
+        try {
+          const value = await request();
+          if (name === 'getBlockTime' && value == null) throw new Error('block time unavailable');
+          return value;
+        } catch (error) {
+          const wait = 180 * attempts;
+          if (attempts >= 3 || Date.now() + wait - startedAt >= timeoutMs ||
+              !(classifyRpcReadError(error).code === 'RPC_TRANSIENT' || [-32016, -32005, -32004].includes(error.code) ||
+                /block time unavailable|minimum context slot|block not available/i.test(error.message))) throw error;
+          log('positions_warn', `Exact read retry stage=${stage} attempt=${attempts} position=${position}`);
+          await new Promise(resolve => setTimeout(resolve, wait));
+          if (Date.now() - startedAt >= timeoutMs || trackedPositionIdentity(getTracked(position)) !== identity) throw error;
+        }
+      }
+    };
     // Pin the exact read to a fresh finalized root, not an indexed portfolio context.
-    const minContextSlot = await connection.getSlot("finalized");
+    const minContextSlot = await read('getSlot', () => connection.getSlot("finalized"));
     if (!Number.isSafeInteger(minContextSlot) || minContextSlot <= 0) return { verified: false, reason: "invalid_context" };
     if (Date.now() - startedAt >= timeoutMs) return { verified: false, reason: "verification_timeout" };
-    const response = await connection.getAccountInfoAndContext(new PublicKey(position), { commitment: "finalized", minContextSlot });
+    const response = await read('getAccountInfoAndContext', () => connection.getAccountInfoAndContext(new PublicKey(position), { commitment: "finalized", minContextSlot }));
     const slot = response?.context?.slot;
     if (!Number.isSafeInteger(slot) || slot < minContextSlot || !Object.hasOwn(response, "value")) {
       return { verified: false, reason: "stale_or_missing_context" };
     }
     if (Date.now() - startedAt >= timeoutMs) return { verified: false, reason: "verification_timeout" };
-    const blockTime = await connection.getBlockTime(slot);
+    const blockTime = await read('getBlockTime', () => connection.getBlockTime(slot));
     if (!Number.isSafeInteger(blockTime) || blockTime * 1000 < Date.parse(tracked.deployed_at) ||
         blockTime * 1000 > Date.now() + 5000 || startedAt - blockTime * 1000 > 120_000) {
       return { verified: false, reason: "stale_context" };
@@ -1428,10 +1461,12 @@ export function verifyTrackedPosition(position, tracked, {
       source: "exact_position_rpc" };
   });
   const request = boundedRecoveryRead(() => operation, { timeoutMs })
-    .catch((error) => ({
-      verified: false,
-      reason: isRateLimitQuotaError(error) ? "verification_unavailable: MAX_USAGE_REACHED (Helius RPC quota exceeded — replace RPC key/endpoint)" : "verification_unavailable",
-    }));
+    .catch((error) => {
+      const code = classifyRpcReadError(error).code;
+      const reason = isRateLimitQuotaError(error) ? "verification_unavailable: MAX_USAGE_REACHED (Helius RPC quota exceeded — replace RPC key/endpoint)" : "verification_unavailable";
+      log('positions_warn', `${reason} stage=${stage} attempts=${attempts} code=${code} position=${position}`);
+      return { verified: false, reason, stage, attempts, code };
+    });
   // A non-cancellable SDK request that timed out still occupies its slot. Do not
   // launch an unlimited succession of replacement requests behind the timeout.
   operation.finally(() => { _exactPositionInflight.delete(key); }).catch(() => {});
@@ -1481,13 +1516,13 @@ async function syncDefinitivePositionScan(scan) {
     complete: true, partial: false, scan_complete: true, scan_error: null, protection_only: true };
   if (_positionSyncInflight.has(scan.wallet)) return;
   // Coalesce and start candidates together: state must never serialize network reads here.
-  const eligible = candidates.filter((tracked) => active.has(tracked.position) ||
-    (tracked.owner_wallet === scan.wallet && Date.now() - Date.parse(tracked.deployed_at) >= 300_000));
+  const eligible = candidates.filter((tracked) => !walletWriter.closing(tracked.position) && (active.has(tracked.position) ||
+    (tracked.owner_wallet === scan.wallet && Date.now() - Date.parse(tracked.deployed_at) >= 300_000)));
   const evidence = new Map(eligible.slice(0, 20).map((tracked) => [tracked.position,
     verifyTrackedPosition(tracked.position, tracked, { walletAddress: scan.wallet })]));
   const stillObserved = (position) => {
     const latest = _positionDiscovery.get(scan.wallet);
-    return latest?.has(position) === active.has(position) && latest?.get(position)?.pool === active.get(position)?.pool;
+    return !walletWriter.closing(position) && latest?.has(position) === active.has(position) && latest?.get(position)?.pool === active.get(position)?.pool;
   };
   const work = (async () => {
     // Do not allow state's legacy adoption path to infer ownership from an index.
@@ -2169,6 +2204,14 @@ async function inspectFinalizedExpectedPosition(attempt, scan) {
   return { state: positionHasNonzeroLiquidity(position) ? "nonzero" : "zero" };
 }
 
+function startVolumeObservation(snapshot, position, pool, mint, attemptId) {
+  if (!snapshot?.thresholds?.screening?.volumeRatioShadowEnabled || snapshot.observed?.volume_shadow_status !== 'pending') return;
+  if (!isVolumeShadowPending({ position, pool, mint, attemptId, capturedAt: snapshot.captured_at })) return;
+  void collectVolumeShadow({ snapshot, position, pool, mint, attemptId, request: gmgnFetch,
+    retry: config.volumeShadowRetry, isPending: isVolumeShadowPending, save: saveVolumeShadow, log })
+    .catch(() => log('volume_shadow', `Observation unavailable for ${position}`));
+}
+
 export async function reconcileExposureAdmission({
   walletAddress = null,
   positionScan = null,
@@ -2179,6 +2222,7 @@ export async function reconcileExposureAdmission({
   scanPositions = () => getMyPositions({ force: true, silent: true }),
   getSignatureStatuses = (signatures) => getConnection().getSignatureStatuses(signatures, { searchTransactionHistory: true }),
   getBlockHeight = () => getConnection().getBlockHeight("finalized"),
+  getTransaction = signature => getConnection().getTransaction(signature, { commitment: 'finalized', maxSupportedTransactionVersion: 0 }),
   inspectExpectedPosition = inspectFinalizedExpectedPosition,
   projectTrackedPosition = projectReconciledTrackedPosition,
   completedAt = new Date().toISOString(),
@@ -2252,14 +2296,25 @@ export async function reconcileExposureAdmission({
           const response = await getSignatureStatuses(signatures);
           if (!Array.isArray(response?.value) || response.value.length !== signatures.length) throw new Error("Invalid signature status response");
           statuses = response.value;
-          if (statuses.some((status) => status === null)) blockHeight = await getBlockHeight();
+          if (statuses.some((status) => status === null)) {
+            blockHeight = await getBlockHeight();
+            for (const [index, tx] of attempt.signed_transactions.entries()) {
+              if (statuses[index] !== null || !(blockHeight > tx.last_valid_block_height)) continue;
+              const landed = await withDeployRpcTimeout(() => getTransaction(tx.signature));
+              if (landed === null) continue;
+              if (landed?.transaction?.signatures?.[0] !== tx.signature || landed.meta?.err === undefined) throw Error('Invalid finalized transaction evidence');
+              statuses[index] = { confirmationStatus: 'finalized', err: landed.meta.err };
+            }
+            // Absence from a scan taken before expiry cannot release capital.
+            if (positionEvidence.state === 'absent' && statuses.includes(null)) positionEvidence = await inspectExpectedPosition(attempt, scan);
+          }
         } catch (error) {
           outcomes.push({ attempt_id: attempt.attempt_id, outcome: "uncertain", reason: String(error.message).slice(0, 160) });
           continue;
         }
       }
       const finalizedSignatures = signatures.filter((signature, index) => (
-        statuses[index]?.confirmationStatus === "finalized" && statuses[index]?.err == null
+        statuses[index]?.confirmationStatus === "finalized" && statuses[index]?.err === null
       ));
       const allDefinitivelyFailed = signatures.length > 0 && attempt.signed_transactions.every((tx, index) => (
         (statuses[index]?.confirmationStatus === "finalized" && statuses[index]?.err != null)
@@ -2273,7 +2328,14 @@ export async function reconcileExposureAdmission({
         ...(ledgerPath ? { ledgerPath } : {}),
       };
       if (positionEvidence.state === "nonzero" && finalizedSignatures.length > 0) {
+        const signed = attempt.signed_transactions.find(tx => tx.role !== 'create_position' && finalizedSignatures.includes(tx.signature));
+        const filterSnapshot = signed?.filter_snapshot ?? null;
+        const actual = scan.positions.find(p => p.position === attempt.position_address);
         const projectionValues = {
+          filter_snapshot: filterSnapshot,
+          pool_name: filterSnapshot?.candidate_name ?? actual?.pair,
+          bin_range: { min: actual?.lower_bin, max: actual?.upper_bin },
+          token_age_hours_at_deploy: attempt.token_age_hours,
           owner_wallet: wallet,
           pool: attempt.pool_address,
           deployed_at: attempt.finalized_at || attempt.submitted_at || attempt.reserved_at,
@@ -2300,7 +2362,7 @@ export async function reconcileExposureAdmission({
             positionAddress: attempt.position_address, observedAt: positionEvidence.observed_at || scan.observed_at || completedAt,
           },
           finalizedAt: completedAt,
-          partial: finalizedSignatures.length < signatures.length,
+          partial: signed?.role !== 'create_and_add_liquidity' && finalizedSignatures.length < signatures.length,
           ...(ledgerPath ? { ledgerPath } : {}),
         });
         const projection = projectTrackedPosition(attempt.position_address, {
@@ -2313,6 +2375,7 @@ export async function reconcileExposureAdmission({
             projection,
           });
         }
+        startVolumeObservation(filterSnapshot, attempt.position_address, attempt.pool_address, attempt.base_mint, attempt.attempt_id);
         outcomes.push({ attempt_id: attempt.attempt_id, outcome: result.idempotent ? "already_confirmed" : "confirmed", revision: result.revision });
       } else if (positionEvidence.state === "zero" && signatures.length > 0) {
         const result = transitionExposureAttempt({ ...transitionInput, status: "partial_empty_position" });
@@ -2502,13 +2565,26 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
   if (String(config.screening.source).toLowerCase() === "gmgn" && !gmgn?.evidence && !gmgn?.identityMismatch) {
     throw Object.assign(new Error("Required GMGN evidence unavailable"), { code: "deferred_unavailable" });
   }
-  const resolved = reconcileTokenAgeEvidence({
+  let resolved = reconcileTokenAgeEvidence({
     meteoraEvidence: freshMeteoraEvidence,
     gmgnEvidence: gmgn?.evidence ?? null,
     meteoraIdentityMismatch: freshMeteoraMint != null && freshMeteoraMint !== baseMint,
     gmgnIdentityMismatch: gmgn?.identityMismatch === true,
   });
-  if (!guards || resolved.status === "blocked") return resolved;
+  if (resolved.status === 'blocked') return resolved;
+  if (checkEntry) {
+    const started = Date.now();
+    const risk = await getRiskFlags(baseMint, undefined, { signal: AbortSignal.timeout(5000), fresh: true }).catch(() => null);
+    const ratio = gmgn?.responseMint === baseMint ? gmgn.priceVsAthPct ?? null : null;
+    const rejected = tokenEntryBlock(config.screening, config.gmgn, ratio, risk);
+    if (rejected) return rejected;
+    const checkedAt = ratio != null ? Math.min(started, Date.parse(gmgn.receivedAt)) : started;
+    if (!Number.isFinite(checkedAt) || (ratio != null && Date.parse(gmgn.receivedAt) > Date.now()) || Date.now() - checkedAt > 60_000) {
+      return {status:'blocked',block_code:'entry_risk_stale',reason:'Stale ATH or risk check'};
+    }
+    resolved = { ...resolved, entryRisk: { risk, ratio, checkedAt } };
+  }
+  if (!guards) return resolved;
   if (poolEntry.pool !== poolAddress || poolEntry.mint !== baseMint || !feeWithinBounds(poolEntry.fee_active_tvl_ratio, config.screening)) {
     return { status: "blocked", block_code: "pool_entry_preflight_invalid", reason: "Fresh pool identity or fee/active-TVL bounds failed." };
   }
@@ -2777,7 +2853,7 @@ async function deployPositionUnlocked({
     }));
     return { success: false, blocked: true, block_code: sizing.block_code, sizing };
   }
-  const entryRevision = JSON.stringify(config.screening);
+  const entryRevision = JSON.stringify([config.screening, config.gmgn?.athFilterPct]);
   const firstExposureSizing = config.screening.firstExposureSizing;
   const volumeCache = new Map();
   const ageResolution = await resolveFreshTokenAgeEvidence({
@@ -3092,10 +3168,16 @@ async function deployPositionUnlocked({
   let submissionStarted = false;
   let emptyPositionFinalized = false;
   const finalizedSignatures = [];
-  const projectConfirmedPosition = (finalizedPosition) => {
-    _positionsCacheAt = 0;
-    consumeStagedFilterSnapshot(pool_address);
+  const signedFilter = () => {
     const filterSnapshot = entrySnapshot?.pool === pool_address && entrySnapshot.base_mint === baseMint ? entrySnapshot : null;
+    if (filterSnapshot && liveCheck.entryRisk) {
+      const { ratio, risk, checkedAt } = liveCheck.entryRisk;
+      Object.assign(filterSnapshot.observed, {
+        price_as_pct_of_ath: ratio ?? null, okx_risk_level: risk?.risk_level ?? null,
+        okx_is_rugpull: risk?.is_rugpull ?? null, okx_is_wash_trading: risk?.is_wash ?? null,
+        okx_risk_coverage: risk?.risk_coverage ?? 'unavailable', entry_risk_checked_at: new Date(checkedAt).toISOString(),
+      });
+    }
     if (filterSnapshot && liveCheck.liveVolume) {
       filterSnapshot.observed.live_volume_checked_at = new Date(liveCheck.volumeCheckedAt).toISOString();
       for (const [name,key] of Object.entries(VOLUME_METRICS)) {
@@ -3104,6 +3186,12 @@ async function deployPositionUnlocked({
         }
       }
     }
+    return filterSnapshot;
+  };
+  const projectConfirmedPosition = (finalizedPosition) => {
+    _positionsCacheAt = 0;
+    consumeStagedFilterSnapshot(pool_address);
+    const filterSnapshot = signedFilter();
     const signalSnapshot = signalSnapshotFromFilter(filterSnapshot);
     const tracked = trackPosition({
       position: positionAddress,
@@ -3147,17 +3235,15 @@ async function deployPositionUnlocked({
       _wideRangeFinalize: isWideRange,
     });
     if (!tracked) throw Object.assign(new Error("Finalized deploy could not be projected into local position state."), { block_code: "finalized_deploy_projection_failed" });
-    if (filterSnapshot?.thresholds?.screening?.volumeRatioShadowEnabled && filterSnapshot.observed?.volume_shadow_status) {
-      void collectVolumeShadow({ snapshot: filterSnapshot, position: positionAddress, pool: pool_address,
-        retry: config.volumeShadowRetry, isPending: isVolumeShadowPending,
-        mint: baseMint, attemptId, request: gmgnFetch, save: saveVolumeShadow, log })
-        .catch(() => log('volume_shadow', `Observation unavailable for ${positionAddress}`));
-    }
+    startVolumeObservation(filterSnapshot, positionAddress, pool_address, baseMint, attemptId);
   };
   let liquiditySubmissionStarted = false;
   const assertEntryPolicyCurrent = () => {
     if (isWideRange && liquiditySubmissionStarted) return;
-    if (config.screening.entryPolicyInvalid || JSON.stringify(config.screening) !== entryRevision) {
+    if (!submissionStarted && walletWriter.emergency) {
+      throw Object.assign(new Error('Stop loss has priority over unsigned entry'), {block_code:'stop_loss_priority'});
+    }
+    if (config.screening.entryPolicyInvalid || JSON.stringify([config.screening, config.gmgn?.athFilterPct]) !== entryRevision) {
       throw Object.assign(new Error('Entry policy changed before signing; defer'), {block_code:'entry_policy_changed'});
     }
   };
@@ -3180,7 +3266,7 @@ async function deployPositionUnlocked({
       error.block_code = refreshedAge.block_code;
       throw error;
     }
-    if (refreshedAge.liveVolume) liveCheck = refreshedAge;
+    if (refreshedAge.liveVolume || refreshedAge.entryRisk) liveCheck = refreshedAge;
     const evidence = refreshedAge.evidence;
     const observedAt = new Date().toISOString();
     if (Math.abs(Date.parse(evidence.token_created_at) - Date.parse(policy.token_created_at)) > 1_000) {
@@ -3282,7 +3368,12 @@ async function deployPositionUnlocked({
       assertDeployOutsideBlackout();
       const block = await withDeployRpcTimeout(() => primary.getLatestBlockhash("confirmed"));
       reloadManagementConfig();
+      reloadScreeningThresholds();
       assertEntryPolicyCurrent();
+      if ((!isWideRange || !liquiditySubmissionStarted) && liveCheck.entryRisk &&
+          !(liveCheck.entryRisk.checkedAt <= Date.now() && Date.now() - liveCheck.entryRisk.checkedAt <= 60_000)) {
+        throw Object.assign(new Error('Risk evidence expired before signing; defer'), { block_code: 'entry_risk_stale' });
+      }
       if (config.screening.volumeRatioLiveEnabled && (!isWideRange || !liquiditySubmissionStarted) &&
           !(liveCheck.liveVolume && liveCheck.volumeCheckedAt <= Date.now() && Date.now() - liveCheck.volumeCheckedAt <= 60_000)) {
         throw Object.assign(new Error('Volume evidence expired before signing; defer'), {block_code:'volume_ratio_unavailable'});
@@ -3299,6 +3390,7 @@ async function deployPositionUnlocked({
       if (transactionRecentBlockhash(transaction) !== block.blockhash) throw new Error("Signed transaction blockhash mismatch");
       journalSignedTransaction({
         wallet: walletAddress, baseMint, attemptId, signature, role,
+        filterSnapshot: amountBearing ? signedFilter() : null,
         recentBlockhash: block.blockhash, lastValidBlockHeight: block.lastValidBlockHeight,
         positionAddress,
       });
@@ -3343,7 +3435,16 @@ async function deployPositionUnlocked({
           liquiditySubmissionStarted = false;
           throw error;
         }
-        if (!isExpiredBlockhashError(error) || replacement === maxReplacements) throw error;
+        if (error.finalizedFailure) throw error;
+        // An expiry notification may arrive after the transaction landed.
+        // Resolve this exact signature even on the last allowed attempt.
+        const landed = await withDeployRpcTimeout(() => primary.getSignatureStatuses([signature], { searchTransactionHistory: true })).catch(() => null);
+        if (landed?.value?.[0]?.confirmationStatus === 'finalized' && landed.value[0].err === null) {
+          finalizedSignatures.push(signature);
+          log('deploy_submit', `Recovered finalized signature ${signature} after confirmation error`);
+          return signature;
+        }
+        if (!isExpiredBlockhashError(error)) throw error;
         const evidenceObservedAt = new Date().toISOString();
         let retryEvidence;
         try {
@@ -3354,6 +3455,11 @@ async function deployPositionUnlocked({
           const finalizedTransactions = await Promise.all(phaseTransactions.map(item => withDeployRpcTimeout(() => primary.getTransaction(item.signature, {
             commitment: "finalized", maxSupportedTransactionVersion: 0,
           }))));
+          const tx = finalizedTransactions.at(-1);
+          if (tx?.transaction?.signatures?.[0] === signature && tx.meta?.err === null) {
+            finalizedSignatures.push(signature);
+            return signature;
+          }
           const expectedPositionAccount = await withDeployRpcTimeout(() => primary.getAccountInfo(newPosition.publicKey, "finalized"));
           const walletScan = await withDeployRpcTimeout(() => getMyPositions({ force: true, silent: true }), { timeoutMs: 30_000 });
           retryEvidence = classifyExpiredUnlandedDeployEvidence({
@@ -3377,7 +3483,7 @@ async function deployPositionUnlocked({
           attempt_id: attemptId, pool_address, base_mint: baseMint, role, replacement,
           signature, reason: retryEvidence.reason,
         }));
-        if (!retryEvidence.retry) throw error;
+        if (!retryEvidence.retry || replacement === maxReplacements) throw error;
       }
     }
     throw new Error("Deploy replacement budget exhausted.");
@@ -3753,12 +3859,14 @@ export async function getPositionPnl({ pool_address, position_address }) {
       if (p) {
         const trailing = buildTrailingStatus(position_address, p.pnl_pct);
         return {
-          pnl_usd: p.pnl_usd,
+          pnl_usd: p.pnl_true_usd ?? (p.pnl_currency === 'SOL' ? null : p.pnl_usd),
+          pnl_sol: p.pnl_sol ?? null,
+          pnl_currency: p.pnl_currency ?? 'USD',
           pnl_pct: p.pnl_pct,
           pnl_pct_suspicious: !!p.pnl_pct_suspicious,
-          current_value_usd: p.total_value_usd,
-          unclaimed_fee_usd: p.unclaimed_fees_usd,
-          all_time_fees_usd: p.collected_fees_usd,
+          current_value_usd: p.total_value_true_usd ?? p.total_value_usd,
+          unclaimed_fee_usd: p.unclaimed_fees_true_usd ?? p.unclaimed_fees_usd,
+          all_time_fees_usd: p.collected_fees_true_usd ?? p.collected_fees_usd,
           fee_per_tvl_24h: p.fee_per_tvl_24h,
           in_range: p.in_range,
           lower_bin: p.lower_bin,
@@ -3784,11 +3892,13 @@ export async function getPositionPnl({ pool_address, position_address }) {
       if (p) {
         const trailing = buildTrailingStatus(position_address, p.pnl_pct);
         return {
-          pnl_usd: p.pnl_usd,
+          pnl_usd: p.pnl_true_usd ?? (p.pnl_currency === 'SOL' ? null : p.pnl_usd),
+          pnl_sol: p.pnl_sol ?? null,
+          pnl_currency: p.pnl_currency ?? 'USD',
           pnl_pct: p.pnl_pct,
-          current_value_usd: p.total_value_usd,
-          unclaimed_fee_usd: p.unclaimed_fees_usd,
-          all_time_fees_usd: p.collected_fees_usd,
+          current_value_usd: p.total_value_true_usd ?? p.total_value_usd,
+          unclaimed_fee_usd: p.unclaimed_fees_true_usd ?? p.unclaimed_fees_usd,
+          all_time_fees_usd: p.collected_fees_true_usd ?? p.collected_fees_usd,
           fee_per_tvl_24h: p.fee_per_tvl_24h,
           in_range: p.in_range,
           lower_bin: p.lower_bin,
@@ -3842,14 +3952,20 @@ function normalizeRelayPosition(position) {
   if (!position || typeof position !== "object") return position;
   if (!config.management.solMode) return position;
 
-  const totalValueNative = position.total_value_native ?? position.total_value_usd;
-  const unclaimedFeesNative = position.unclaimed_fees_native ?? position.unclaimed_fees_usd;
-  const collectedFeesNative = position.collected_fees_native ?? position.collected_fees_usd;
-  const pnlNative = position.pnl_native ?? position.pnl_usd;
+  const totalValueNative = position.total_value_native ?? null;
+  const unclaimedFeesNative = position.unclaimed_fees_native ?? null;
+  const collectedFeesNative = position.collected_fees_native ?? null;
+  const pnlNative = position.pnl_native ?? null;
   const derivedPnlPct = position.pnl_pct_derived_native ?? position.pnl_pct_derived;
 
   return {
     ...position,
+    pnl_currency: 'SOL',
+    pnl_sol: position.pnl_native ?? null,
+    pnl_true_usd: position.pnl_true_usd ?? position.pnl_usd,
+    total_value_true_usd: position.total_value_true_usd ?? position.total_value_usd,
+    unclaimed_fees_true_usd: position.unclaimed_fees_true_usd ?? position.unclaimed_fees_usd,
+    collected_fees_true_usd: position.collected_fees_true_usd ?? position.collected_fees_usd,
     total_value_usd: totalValueNative,
     unclaimed_fees_usd: unclaimedFeesNative,
     collected_fees_usd: collectedFeesNative,
@@ -4101,6 +4217,9 @@ export async function getMyPositions({ force = false, silent = false } = {}) {
         ])).digest("hex").slice(0, 8)}`;
         positions.push({
           position:           positionAddress,
+          pnl_currency:       config.management.solMode ? 'SOL' : 'USD',
+          deposits_missing_raw: depositsMissing,
+          price_missing_raw: !valuationComplete,
           pool:               pool.poolAddress,
           pair:               tracked?.pool_name || `${pool.tokenX}/${pool.tokenY}`,
           base_mint:          pool.tokenXMint,
@@ -4415,7 +4534,7 @@ export async function claimFees({ position_address }) {
 
     const txHashes = [];
     for (const tx of txs) {
-        const txHash = await sendAndConfirmTransactionWithRetry(getConnection(), tx, [wallet]);
+      const txHash = await sendFreshCloseTransaction(getWriteRpcConnection(), tx, wallet);
       txHashes.push(txHash);
     }
     log("claim", `SUCCESS txs: ${txHashes.join(", ")}`);
@@ -4596,7 +4715,8 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
   const cachedCloseSnapshot = _positionsCache?.positions?.find((position) => position.position === position_address) || null;
   const lifecycleIdentity = trackedPositionIdentity(tracked);
   const assertCloseLifecycle = () => {
-    if (trackedPositionIdentity(getTrackedPosition(position_address)) !== lifecycleIdentity) throw new Error("Close lifecycle changed");
+    const current = getTrackedPosition(position_address);
+    if (current?.closed || trackedPositionIdentity(current) !== lifecycleIdentity) throw new Error("Close lifecycle changed");
   };
 
   function buildCloseSummary({
@@ -4637,6 +4757,7 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
   }
 
   let closeSubmissionStarted = false;
+  let minContextSlot;
   let closeSubmittedSignature = null;
   const submittedClaimSignatures = [];
   const submittedCloseSignatures = [];
@@ -4647,7 +4768,8 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
     // Exact finalized account and lifecycle authority, including the absent-account path.
     try {
       const evidence = await verifyTrackedPosition(position_address, tracked, { walletAddress: wallet.publicKey.toString() });
-      if (!evidence.verified) throw new Error(evidence.reason || "Exact account verification unavailable");
+      if (!evidence.verified) throw new Error(`${evidence.reason || "Exact account verification unavailable"} stage=${evidence.stage ?? 'validation'}`);
+      minContextSlot = evidence.context_slot;
       if (evidence.closed) {
         log("close_warn", `Position ${position_address} not found on-chain — already closed. Cleaning local state.`);
         recordClose(position_address, reason || "already closed (preflight)", tracked);
@@ -4674,7 +4796,8 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
     }
 
     const poolAddress = await lookupPoolForPosition(position_address, wallet.publicKey.toString());
-    const poolMeta = await getPoolMetadata(poolAddress);
+    // Display metadata is optional; a slow REST endpoint must never delay removal.
+    const poolMeta = poolMetadataCache.get(String(poolAddress)) ?? { name: tracked?.pool_name };
     if (shouldUseLpAgentRelay()) {
       let relaySubmitted = false;
       try {
@@ -4838,6 +4961,8 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
             decision_code: machine.decision_code,
             trigger_pnl_pct: machine.trigger_pnl_pct,
             trigger_pnl_usd: machine.trigger_pnl_usd,
+            trigger_pnl_sol: machine.trigger_pnl_sol,
+            trigger_pnl_currency: machine.trigger_pnl_currency,
             trigger_id: machine.trigger_id,
             trigger_time: machine.trigger_time,
             settled_pnl_pct: machine.settled_pnl_pct,
@@ -4945,24 +5070,50 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
     const claimTxHashes = [];
     const closeTxHashes = [];
 
-    // ─── Step 1: Claim Fees (to clear account state) ───────────
+    // ─── Step 1: Claim Fees as part of the withdrawal when possible ───
+    const readPosition = async () => {
+      try {
+        const position = await pool.getPosition(positionPubKey);
+        const data = position?.positionData;
+        if (!Array.isArray(data?.positionBinData) || !data.positionBinData.length ||
+            !Number.isInteger(data.lowerBinId) || !Number.isInteger(data.upperBinId) ||
+            data.lowerBinId > data.upperBinId || data.positionBinData.some(bin => !/^\d+$/.test(String(bin.positionLiquidity)))) {
+          throw new Error('malformed position bins');
+        }
+        return { position, data, hasLiquidity: data.positionBinData.some(bin => new BN(bin.positionLiquidity).gtn(0)) };
+      } catch (e) {
+        throw new Error(`Position liquidity preflight unavailable: ${e.message}`);
+      }
+    };
+    const remove = data => pool.removeLiquidity({
+      user: wallet.publicKey, position: positionPubKey, fromBinId: data.lowerBinId, toBinId: data.upperBinId,
+      bps: new BN(10000), shouldClaimAndClose: true,
+    });
+    const send = (tx,phase='withdraw') => sendFreshCloseTransaction(getWriteRpcConnection(), tx, wallet, undefined, {
+      minContextSlot, assertCurrent: assertCloseLifecycle,
+      beforeSend: (signature, expiry) => journalCloseSignature(position_address, closeAttemptId, signature, expiry, phase),
+    });
+    let inventory = await readPosition();
+    const atomicPlan = inventory.hasLiquidity ? await remove(inventory.data) : null;
+    const atomic = canCloseAtomically(atomicPlan, pool, positionPubKey, wallet.publicKey, inventory.data);
     const recentlyClaimed = tracked?.last_claim_at && (Date.now() - new Date(tracked.last_claim_at).getTime()) < 60_000;
     let claimSubmissionStarted = false;
     try {
-      if (recentlyClaimed) {
+      if (atomic) {
+        log('close', 'Atomic withdrawal: remove liquidity, claim fees and close in one transaction');
+      } else if (recentlyClaimed && inventory.hasLiquidity) {
         log("close", `Step 1: Skipping claim — fees already claimed ${Math.round((Date.now() - new Date(tracked.last_claim_at).getTime()) / 1000)}s ago`);
       } else {
         log("close", `Step 1: Claiming fees for ${position_address}`);
-        const positionData = await pool.getPosition(positionPubKey);
         const claimTxs = await pool.claimSwapFee({
           owner: wallet.publicKey,
-          position: positionData,
+          position: inventory.position,
         });
         if (claimTxs && claimTxs.length > 0) {
           for (const tx of claimTxs) {
             assertCloseLifecycle();
             claimSubmissionStarted = true;
-            const claimHash = await sendFreshCloseTransaction(getConnection(), tx, wallet);
+            const claimHash = await send(tx, 'claim');
             submittedClaimSignatures.push(claimHash);
             claimTxHashes.push(claimHash);
           }
@@ -4970,54 +5121,41 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
         }
       }
     } catch (e) {
+      if (claimSubmissionStarted && !e.beforeBroadcast) {
+        e.ambiguousClaim = true;
+        const signature = closeSignatureFromError(e);
+        if (signature) submittedClaimSignatures.push(signature);
+      }
       if (claimSubmissionStarted) throw e;
+      if (!inventory.hasLiquidity && [inventory.data.feeX, inventory.data.feeY].some(v => String(v) !== '0')) throw e;
       log("close_warn", `Step 1 (Claim) failed or nothing to claim: ${e.message}`);
     }
 
     // ─── Step 2: Remove Liquidity & Close ──────────────────────
-    let hasLiquidity = false;
-    let closeFromBinId = -887272;
-    let closeToBinId = 887272;
-    try {
-      const positionDataForClose = await pool.getPosition(positionPubKey);
-      const processed = positionDataForClose?.positionData;
-      if (processed) {
-        closeFromBinId = processed.lowerBinId ?? closeFromBinId;
-        closeToBinId = processed.upperBinId ?? closeToBinId;
-        const bins = Array.isArray(processed.positionBinData) ? processed.positionBinData : [];
-        hasLiquidity = bins.some((bin) => new BN(bin.positionLiquidity || "0").gt(new BN(0)));
-      }
-    } catch (e) {
-      throw new Error(`Position liquidity preflight unavailable: ${e.message}`);
-    }
-
-    if (hasLiquidity) {
+    if (claimSubmissionStarted) inventory = await readPosition();
+    if (inventory.hasLiquidity) {
       log("close", `Step 2: Removing liquidity and closing account`);
-      const closeTx = await pool.removeLiquidity({
-        user: wallet.publicKey,
-        position: positionPubKey,
-        fromBinId: closeFromBinId,
-        toBinId: closeToBinId,
-        bps: new BN(10000),
-        shouldClaimAndClose: true,
-      });
+      const closeTx = claimSubmissionStarted ? await remove(inventory.data) : atomicPlan;
+      if (!closeTx || (Array.isArray(closeTx) && !closeTx.length)) throw Error('Missing SDK withdrawal plan');
 
       for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
         assertCloseLifecycle();
         closeSubmissionStarted = true;
         try {
-          const txHash = await sendFreshCloseTransaction(getConnection(), tx, wallet);
+          const txHash = await send(tx);
           closeSubmittedSignature = txHash;
           submittedCloseSignatures.push(txHash);
           closeTxHashes.push(txHash);
         } catch (error) {
-      const closeSignature = closeSignatureFromError(error);
+          const closeSignature = closeSignatureFromError(error);
           if (closeSignature && !submittedCloseSignatures.includes(closeSignature)) submittedCloseSignatures.push(closeSignature);
           throw error;
         }
       }
     } else {
       log("close", `Step 2: No position liquidity detected, closing account`);
+      if ([inventory.data.feeX, inventory.data.feeY, inventory.data.rewardOne, inventory.data.rewardTwo]
+          .some(value => value != null && String(value) !== '0')) throw Error('Unclaimed fees or rewards remain on empty position');
       const closeTx = await pool.closePosition({
         owner: wallet.publicKey,
         position: { publicKey: positionPubKey },
@@ -5025,7 +5163,7 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
       assertCloseLifecycle();
       closeSubmissionStarted = true;
       try {
-        const txHash = await sendFreshCloseTransaction(getConnection(), closeTx, wallet);
+        const txHash = await send(closeTx);
         closeSubmittedSignature = txHash;
         submittedCloseSignatures.push(txHash);
         closeTxHashes.push(txHash);
@@ -5038,6 +5176,7 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
     const txHashes = [...claimTxHashes, ...closeTxHashes];
     log("close", `Step 2 OK (close only): ${closeTxHashes.join(", ") || "none"}`);
     log("close", `SUCCESS txs: ${txHashes.join(", ")}`);
+    if (closeTxHashes.length) walletWriter.beginSettlement(position_address);
     // Wait for RPC to reflect withdrawn balances before returning — prevents
     // agent from seeing zero balance when attempting post-close swap
     await new Promise(r => setTimeout(r, 5000));
@@ -5129,6 +5268,8 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
         decision_code: machine.decision_code,
         trigger_pnl_pct: machine.trigger_pnl_pct,
         trigger_pnl_usd: machine.trigger_pnl_usd,
+        trigger_pnl_sol: machine.trigger_pnl_sol,
+        trigger_pnl_currency: machine.trigger_pnl_currency,
         trigger_id: machine.trigger_id,
         trigger_time: machine.trigger_time,
         settled_pnl_pct: machine.settled_pnl_pct,
@@ -5227,13 +5368,13 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
       signature: closeSubmittedSignature ?? closeSignatureFromError(error),
       claim_txs: submittedClaimSignatures,
       close_txs: submittedCloseSignatures,
-      expired_close_txs: isExpiredBlockhashError(error)
+      expired_close_txs: error.finalizedExpiry === true
         ? submittedCloseSignatures.filter((signature) => signature === closeSignatureFromError(error))
         : [],
       submission_lifecycle: classifyCloseSubmission({
-        submissionStarted: closeSubmissionStarted,
-        confirmedFailure: closeSubmissionStarted && isExpiredBlockhashError(error),
-        definiteNotSubmitted: submittedCloseSignatures.length === 0 && isDefinitePreSubmitSimulationFailure(error),
+        submissionStarted: closeSubmissionStarted || error.ambiguousClaim === true,
+        confirmedFailure: closeSubmissionStarted && error.finalizedExpiry === true,
+        definiteNotSubmitted: submittedCloseSignatures.length === 0 && (error.beforeBroadcast === true || isDefinitePreSubmitSimulationFailure(error)),
       }),
     };
   }

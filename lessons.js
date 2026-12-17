@@ -322,6 +322,23 @@ export function beginPerformancePending(position, closeAttemptId = crypto.random
   }
 }
 
+// Persist only transaction identities, never signed bytes. A restart can then
+// distinguish an expired, absent signature from an unresolved submission.
+export function journalCloseSignature(position, attemptId, signature, expiry, phase) {
+  if (!/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature) || !Number.isSafeInteger(expiry) || expiry <= 0 ||
+      !['claim','withdraw'].includes(phase)) throw new Error('Invalid close signature evidence');
+  return mutateLedger(data => {
+    const pending = data.performance_pending.find(m => m.position === position && m.close_attempt_id === attemptId);
+    if (pending?.close_evidence?.position !== position || data.performance.some(p => p.position === position)) {
+      throw new Error('Close journal marker conflict');
+    }
+    const transactions = pending.close_evidence.transactions ??= [];
+    if (transactions.length >= 64 || transactions.some(tx => tx.signature === signature)) throw new Error('Close journal signature conflict');
+    transactions.push({ signature, expiry, phase });
+    return { value: true };
+  }, loadAccountingLedger);
+}
+
 export function resolvePerformancePendingFailure(position, closeAttemptId) {
   const identity = normalizePendingIdentity(position, closeAttemptId);
   if (!identity.position || !identity.closeAttemptId) {
@@ -1224,10 +1241,10 @@ export function getPerformanceSummary() {
 
   if (p.length === 0) return null;
 
-  const totalPnl = p.reduce((s, x) => s + x.pnl_usd, 0);
-  const avgPnlPct = p.reduce((s, x) => s + x.pnl_pct, 0) / p.length;
+  const totalPnl = p.reduce((s, x) => s + (x.settled_pnl_usd ?? x.pnl_usd), 0);
+  const avgPnlPct = p.reduce((s, x) => s + (x.settled_pnl_pct ?? x.pnl_pct), 0) / p.length;
   const avgRangeEfficiency = p.reduce((s, x) => s + x.range_efficiency, 0) / p.length;
-  const wins = p.filter((x) => x.pnl_usd > 0).length;
+  const wins = p.filter((x) => (x.settled_pnl_usd ?? x.pnl_usd) > 0).length;
 
   return {
     total_positions_closed: p.length,

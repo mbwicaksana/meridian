@@ -5,9 +5,10 @@ root=pathlib.Path(__file__).resolve().parents[1]
 idx=json.loads((root/'trade-history/index.json').read_text())
 rows={t['position']:t for t in idx['trades'] if t.get('settlement_status')=='authoritative' and isinstance(t.get('pnl_usd'),(int,float))}
 counts=collections.Counter();examples={};signals={};bad=0;files=[];statuses=collections.Counter()
-for f in sorted((root/'logs').glob('snapshots-*.jsonl')):
+from snapshot_logs import snapshot_files, open_snapshot
+for f in snapshot_files(root/'logs'):
  files.append(f.name)
- for line in f.open():
+ for line in open_snapshot(f):
   try:x=json.loads(line)
   except ValueError:bad+=1;continue
   kind=x.get('type','');counts[kind]+=1

@@ -62,7 +62,7 @@ export function formatGmgnScreeningStatus(error) {
     ? "Screening ditunda: GMGN sedang membatasi akses."
     : "Screening ditunda: pemeriksaan GMGN belum dapat diselesaikan."];
   const reasons = {
-    deferred_rate_limit: "Batas request atau cooldown provider aktif",
+    deferred_rate_limit: "Batas permintaan atau masa tunggu dari penyedia",
     deferred_deadline: "Batas waktu pemeriksaan tercapai",
     gmgn_admission_deadline: "Batas waktu antrean akses tercapai",
     deferred_cancelled: "Pemeriksaan dibatalkan",

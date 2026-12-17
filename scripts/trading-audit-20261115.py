@@ -26,9 +26,10 @@ for hours in [2,4,6,12]:
   else:kept.append(t);heapq.heappush(pending,(ts(t['recorded_at']),i))
  out['cooldowns'][hours]={'kept':stats(kept),'skipped':stats(skipped),'proxy_delta':-sum(t['pnl_usd'] for t in skipped)}
 signals={}; ticks={}; trace=collections.defaultdict(lambda:collections.deque(maxlen=25));counts=collections.Counter()
-for file in sorted((root/'logs').glob('snapshots-*.jsonl')):
+from snapshot_logs import snapshot_files, open_snapshot
+for file in snapshot_files(root/'logs'):
  if file.name<'snapshots-2026-11-05.jsonl':continue
- for line in file.open():
+ for line in open_snapshot(file):
   try:x=json.loads(line)
   except ValueError:continue
   p=x.get('position');t=by.get(p)

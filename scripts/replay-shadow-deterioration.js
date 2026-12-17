@@ -13,8 +13,9 @@ const records = new Map(rows.map(row => {
   const record = JSON.parse(fs.readFileSync(`trade-history/${row.json_file}`));
   return [record.position, { row, record, ticks: [] }];
 }));
-for (const file of fs.readdirSync('logs').filter(name => /^snapshots-.*\.jsonl$/.test(name)).sort()) {
-  for (const line of fs.readFileSync(`logs/${file}`, 'utf8').split('\n')) {
+import { snapshotNames, snapshotText } from './snapshot-logs.js';
+for (const file of snapshotNames('logs')) {
+  for (const line of snapshotText(`logs/${file}`).split('\n')) {
     if (!line) continue;
     let tick; try { tick = JSON.parse(line); } catch { continue; }
     const item = records.get(tick.position);

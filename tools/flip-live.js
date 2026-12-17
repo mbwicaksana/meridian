@@ -1,7 +1,7 @@
 import BN from 'bn.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {PublicKey, SYSVAR_CLOCK_PUBKEY, Transaction, TransactionMessage, VersionedTransaction} from '@solana/web3.js';
-import {NATIVE_MINT} from '@solana/spl-token';
+import {NATIVE_MINT, getAssociatedTokenAddressSync, createAssociatedTokenAccountIdempotentInstruction} from '@solana/spl-token';
 import bs58 from 'bs58';
 import {openJournal,observe,publish,collectReceipt,snapshot} from './flip-audit.js';
 import {
@@ -43,6 +43,7 @@ export function eligible(p,t,c,stop,anchor,count){
   const cap=p?.filter_snapshot?.observed?.market_cap,age=p?.token_age_hours_at_deploy;
   const at=Date.parse(t.source_observed_at),b=t.active_bin;
   if(c?.mode!=='live'||!p||p.closed!==false||p.pending_close_trigger||p.close_intent_active||p.strategy!=='bid_ask'||p.amount_x!==0||
+    t.price_missing||t.price_missing_raw||t.deposits_missing||t.deposits_missing_raw||t.pnl_fallback||t.valuation_complete===false||
     p.position!==t.position||!Number.isFinite(Date.parse(p.deployed_at))||!Number.isFinite(at)||at<Date.parse(p.deployed_at)||at>Date.now()||Date.now()-at>15000||
     ![cap,age,c.minTokenAgeHours,c.minMarketCapUsd,c.triggerPriceDropPct,t.pnl_pct,stop,t.token_amount].every(Number.isFinite)||
     c.minTokenAgeHours<0||c.minMarketCapUsd<=0||cap<=c.minMarketCapUsd||age<c.minTokenAgeHours||t.pnl_pct<=stop||stop>=0||t.pnl_pct_suspicious!==false||t.token_amount<=0||
@@ -294,7 +295,11 @@ export async function prepareFlip(rpc, p, b, {valid = () => true, sleep = delay}
   const retry = {valid, sleep, counts: {}};
   const sdk = await import('@meteora-ag/dlmm');
   const owner = new PublicKey(p.owner_wallet), key = new PublicKey(p.position);
-  const pool = await sdk.default.create(rpc, new PublicKey(p.pool), {skipSolWrappingOperation: true});
+  // Scope this adapter to a single SDK builder. Its CU probe omits the ATA
+  // setup from rebalancePositionInstruction. Simulate both idempotent creates
+  // in the probe; the exact final transaction is simulated below on the real RPC.
+  const sdkRpc = Object.create(rpc);
+  const pool = await sdk.default.create(sdkRpc, new PublicKey(p.pool), {skipSolWrappingOperation: true});
   const {min, max} = p.bin_range;
   if (b < min || b >= max || max - min + 1 > sdk.MAX_BINS_PER_POSITION.toNumber() ||
       pool.lbPair.activeId !== b || pool.lbPair.binStep !== p.bin_step ||
@@ -316,6 +321,17 @@ export async function prepareFlip(rpc, p, b, {valid = () => true, sleep = delay}
       !s.actualAmountXWithdrawn.eq(dust) || dust.muln(DUST_DENOMINATOR).gt(x)) {
     throw Error(`Unsafe net transfer: X mismatch x=${x} deposited=${s.amountXDeposited} withdrawn=${s.actualAmountXWithdrawn} expected_dust=${dust}`);
   }
+  sdkRpc.simulateTransaction = (probe, options) => {
+    if (!options?.replaceRecentBlockhash || options.sigVerify !== false) return rpc.simulateTransaction(probe, options);
+    const message = TransactionMessage.decompile(probe.message);
+    const last = message.instructions.at(-1);
+    if (message.instructions.length !== 2 || !last.programId.equals(pool.program.programId) ||
+        pool.program.coder.instruction.decode(last.data)?.name !== 'rebalanceLiquidity') return rpc.simulateTransaction(probe, options);
+    const setup = [pool.tokenX, pool.tokenY].map(token => createAssociatedTokenAccountIdempotentInstruction(owner,
+      getAssociatedTokenAddressSync(token.publicKey, owner, true, token.owner), owner, token.publicKey, token.owner));
+    message.instructions.splice(1, 0, ...setup);
+    return rpc.simulateTransaction(new VersionedTransaction(message.compileToV0Message()), {...options, minContextSlot: initial.slot});
+  };
   const {initBinArrayInstructions, rebalancePositionInstruction: ix} = await pool.rebalancePosition(sim, new BN(0), owner, 0);
   const last = ix.at(-1), coder = pool.program.coder.instruction;
   const decoded = coder.decode(last.data);

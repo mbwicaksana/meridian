@@ -26,6 +26,17 @@ const candidate = (id, fee, overrides = {}) => ({ ...pool(id, fee), timeframe: '
   active_tvl: 1000, fee_pct: 2, token_age_hours: 12, ...overrides });
 const choose = (candidates, extra = {}) => run(candidates, {settings: {screening}, ...extra});
 
+test('a preferred pool, even when requested exactly, cannot bypass the configured risk or ATH gates',()=>{
+  const settings={screening:{...screening,source:'gmgn',requireOkxRiskCheck:true,blockOkxRugpull:true},gmgn:{athFilterPct:-15}};
+  const valid={risk_checked:true,price_vs_ath_pct:85};
+  const second=candidate(b,4,valid);
+  for (const override of [{risk_checked:false},{is_rugpull:true},{is_wash:true},{price_vs_ath_pct:null},{price_vs_ath_pct:85.001}]) {
+    const items=[candidate(a,1.5,{...valid,...override}),second];
+    assert.equal(choose(items,{settings}).selected_pool,b);
+    assert.equal(choose(items,{settings,opportunity:{candidate_pool:a,candidate_base_mint:a}}).selected_pool,null);
+  }
+});
+
 test('custom R and B share a boundary; priority is half open and cannot override rejection', () => {
   const settings={screening:{...screening,matureTokenRiskMinAgeHours:72,highBaseFeeMinPct:3,
     poolVolumeActiveTvlBoundaryPct:40,feeActiveTvlPriorityMinPct:0.8,feeActiveTvlPriorityMaxPct:1.5}};

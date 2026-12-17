@@ -301,6 +301,8 @@ export const config = {
     minTokenAgeHours:   u.minTokenAgeHours   ?? null, // null = no minimum
     maxTokenAgeHours:   u.maxTokenAgeHours   ?? null, // null = no maximum
     athFilterPct:       u.athFilterPct       ?? null, // e.g. -20 = only deploy if price is >= 20% below ATH
+    requireOkxRiskCheck: u.requireOkxRiskCheck ?? false,
+    blockOkxRugpull: u.blockOkxRugpull ?? false,
     loneCandidateMinDegen: u.loneCandidateMinDegen ?? 65,
   },
 
@@ -709,6 +711,8 @@ export function reloadScreeningThresholds() {
     if (fresh.minTokenAgeHours  !== undefined) s.minTokenAgeHours = fresh.minTokenAgeHours;
     if (fresh.maxTokenAgeHours  !== undefined) s.maxTokenAgeHours = fresh.maxTokenAgeHours;
     if (fresh.athFilterPct      !== undefined) s.athFilterPct     = fresh.athFilterPct;
+    if (fresh.requireOkxRiskCheck !== undefined) s.requireOkxRiskCheck = fresh.requireOkxRiskCheck;
+    if (fresh.blockOkxRugpull !== undefined) s.blockOkxRugpull = fresh.blockOkxRugpull;
     if (fresh.loneCandidateMinDegen != null) s.loneCandidateMinDegen = Number(fresh.loneCandidateMinDegen);
     if (fresh.maxBundlePct      != null) s.maxBundlePct     = fresh.maxBundlePct;
     if (fresh.avoidPvpSymbols   !== undefined) s.avoidPvpSymbols = fresh.avoidPvpSymbols;

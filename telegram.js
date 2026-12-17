@@ -34,6 +34,8 @@ export function telegramHttpsRequest(url, options = {}, requestFactory = https.r
     const request = requestFactory(url, {
       method: options.method || "GET",
       headers: options.headers,
+      // A stale pooled TLS connection can reset during a non-idempotent send.
+      ...(options.method === 'POST' ? { agent: false } : {}),
       family: 4,
     }, (response) => {
       const chunks = [];
@@ -60,7 +62,15 @@ export function telegramHttpsRequest(url, options = {}, requestFactory = https.r
       finish(reject, error);
       request.destroy(error);
     }, options.timeoutMs || TELEGRAM_REQUEST_TIMEOUT_MS);
-    request.on("error", (error) => finish(reject, error));
+    let connected = false;
+    request.on('socket', socket => {
+      connected = !socket.connecting;
+      socket.once('secureConnect', () => { connected = true; });
+    });
+    request.on("error", (error) => {
+      if (!connected && request.socket && !request.reusedSocket && error.code === 'ECONNRESET') error.beforeTls = true;
+      finish(reject, error);
+    });
     if (options.body) request.write(options.body);
     request.end();
   });
@@ -108,6 +118,7 @@ export function isEnabled() {
 export function shouldRetryTelegramRequest(status, error = null) {
   if (status === 429 || status >= 500) return true;
   if (!error) return false;
+  if (error.beforeTls === true && error.code === 'ECONNRESET') return true;
   const retryableCodes = new Set([
     "ENOTFOUND",
     "EAI_AGAIN",
@@ -144,7 +155,12 @@ async function requestTelegram(method, body, { attempts = 3, retryServerErrors =
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      if (res.ok) return await res.json();
+      if (res.ok) {
+        const payload = await res.json();
+        if (payload?.ok === true) return payload;
+        lastError = `${method} unconfirmed: Telegram code ${payload?.error_code ?? 'unknown'}`;
+        break;
+      }
 
       const errorBody = await res.text();
       lastError = `${method} ${res.status}: ${errorBody.slice(0, 200)}`;
@@ -527,7 +543,7 @@ export function stopPolling() {
 
 // ─── Notification helpers ────────────────────────────────────────
 
-function escapeHtml(text) {
+export function escapeHtml(text) {
   if (text == null) return "";
   return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

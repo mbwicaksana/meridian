@@ -17,14 +17,18 @@ export function fromClosedCandles(rows, end, length = 2, options = {}) {
   const byTime = new Map();
   for (const row of rows) {
     if (!Array.isArray(row)) throw Error('invalid OHLC');
-    const [t,o,h,l,c] = row.slice(0,5).map(indicatorNumber);
+    const t = indicatorNumber(row[0]);
     if (!Number.isSafeInteger(t) || t <= 0 || t % 900) throw Error('invalid candle timestamp');
     if (t >= end) continue;
-    if (byTime.has(t) || ![o,h,l,c].every(n=>Number.isFinite(n)&&n>0) || l>Math.min(o,c) || h<Math.max(o,c)) throw Error('invalid OHLC');
-    byTime.set(t,{time:t,open:o,high:h,low:l,close:c});
+    if (byTime.has(t)) throw Error('invalid OHLC: duplicate candle');
+    byTime.set(t,row);
   }
   const candles=[];
-  for(let t=end-900;byTime.has(t);t-=900) candles.unshift(byTime.get(t));
+  for(let t=end-900;byTime.has(t);t-=900) {
+    const [o,h,l,c] = byTime.get(t).slice(1,5).map(indicatorNumber);
+    if (![o,h,l,c].every(n=>Number.isFinite(n)&&n>0) || l>Math.min(o,c) || h<Math.max(o,c)) throw Error('invalid OHLC');
+    candles.unshift({time:t,open:o,high:h,low:l,close:c});
+  }
   const minimum = Math.max(length + 1, adaptiveBollingerEnabled ? minIndicatorCandles : bollingerPeriod);
   if (candles.length < minimum) {
     throw Object.assign(new Error(`insufficient contiguous candles: ${candles.length}/${minimum}`), {

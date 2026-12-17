@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { walletWriter } from '../wallet-write.js';
+import { classifyRpcReadError, isRateLimitQuotaError } from '../tools/rpc.js';
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { test } from "node:test";
@@ -19,7 +21,7 @@ test("omissions immediately block entry without waiting for unrelated protection
   let finish;
   const waiting = new Promise(resolve => { finish = resolve; });
   const context = vm.createContext({
-    POSITIONS_CACHE_TTL: 300_000, _positionSyncInflight: new Map(), _positionDiscovery: new Map(), _positionProtection: new Map(),
+    walletWriter, POSITIONS_CACHE_TTL: 300_000, _positionSyncInflight: new Map(), _positionDiscovery: new Map(), _positionProtection: new Map(),
     getTrackedPositions: () => [tracked], getTrackedPosition: () => tracked,
     getWalletAddress: () => "wallet", log: () => {},
     verifyTrackedPosition: () => waiting,
@@ -68,7 +70,7 @@ function exactHarness(extra = {}) {
       return { context: { slot: 101 }, value: account() };
     }, getBlockTime: async () => Math.floor(Date.now() / 1000), ...extra.connection };
   const context = vm.createContext({ Buffer, PublicKey, setTimeout, clearTimeout, _exactPositionInflight: new Map(),
-    RECOVERY_RPC_TIMEOUT_MS: 100, getDlmmProgramId: () => new PublicKey(program), getConnection: () => connection,
+    classifyRpcReadError, isRateLimitQuotaError, log: () => {}, RECOVERY_RPC_TIMEOUT_MS: 100, getDlmmProgramId: () => new PublicKey(program), getConnection: () => connection,
     getTrackedPosition: () => current });
   vm.runInContext(["boundedRecoveryRead", "trackedPositionIdentity", "verifyTrackedPosition"].map(name => extract(name)).join("\n"), context);
   return { run: (options = {}) => context.verifyTrackedPosition(id, structuredClone(current), { connection, timeoutMs: 100, ...options }),
@@ -101,6 +103,17 @@ test("missing/stale contexts, wrong program/wallet/pool, malformed accounts neve
   assert.equal((await exactHarness({ tracked: { closed: true, bin_range: { min: 0, max: 1 } } }).run()).verified, false);
 });
 
+test('transient block-time failures retry only the same finalized slot; rate limit is reported without retry',async()=>{
+  const slots=[];
+  const h=exactHarness({connection:{getBlockTime:async slot=>{
+    slots.push(slot);if(slots.length===1)throw Error('fetch failed');return Math.floor(Date.now()/1000);
+  }}});
+  assert.equal((await h.run({timeoutMs:1000})).verified,true);
+  assert.deepEqual(slots,[101,101]);assert.equal(h.reads(),1);
+  const quota=await exactHarness({connection:{getSlot:async()=>{throw Error('429');}}}).run();
+  assert.equal(quota.attempts,1);assert.equal(quota.stage,'getSlot');assert.equal(quota.code,'MAX_USAGE_REACHED');
+});
+
 test("timeouts are bounded and do not accumulate unbounded replacement RPCs", async () => {
   let reads = 0;
   const h = exactHarness({ connection: { getSlot: () => { reads++; return new Promise(() => {}); } } });
@@ -122,7 +135,7 @@ function syncHarness(extra = {}) {
   let stored = { positions: { [id]: seed(extra.tracked) } };
   let markers = 0;
   let verifications = 0;
-  const context = vm.createContext({ setTimeout, clearTimeout, POSITIONS_CACHE_TTL: 300_000, SYNC_GRACE_MS: 300_000,
+  const context = vm.createContext({ walletWriter, setTimeout, clearTimeout, POSITIONS_CACHE_TTL: 300_000, SYNC_GRACE_MS: 300_000,
     STOP_LOSS_CONFIRMATION_DEFAULTS: {}, _positionSyncInflight: new Map(), _positionDiscovery: new Map(), _positionProtection: new Map(),
     load: () => structuredClone(stored), save: value => { stored = structuredClone(value); }, log: () => {},
     getTrackedPositions: () => Object.values(structuredClone(stored.positions)), getTrackedPosition: key => structuredClone(stored.positions[key] ?? null),
@@ -361,7 +374,7 @@ test("executor stop-loss wrapper admits only the fresh protected target and keep
     reloadManagementConfig: () => reload,
     reloadGuardConfig: () => {},
     selectPositionProtectionScan: (value, target) => { selections.push(target); return select(value, target); },
-    PROTECTED_TOOLS: new Set(["close_position", "deploy_position"]), SCREENING_DISCOVERY_TOOLS: new Set(),
+    WRITE_TOOLS: new Set(['close_position','deploy_position']), PROTECTED_TOOLS: new Set(["close_position", "deploy_position"]), SCREENING_DISCOVERY_TOOLS: new Set(),
     GUARD_BRANCH_CODES: new Set(["CONTINUING_DETERIORATION_BELOW_FAST"]),
     CONTINUING_DETERIORATION_RELEASE_CAPABILITY: { continuingDeteriorationClose: false, blockCode: "blocked_release_shadow_only" },
     toolMap: { close_position: async () => { submissions++; return { success: true }; },
@@ -373,7 +386,7 @@ test("executor stop-loss wrapper admits only the fresh protected target and keep
     getWalletBalances: async () => ({ wallet, sol: 10 }), inspectOperatorAmountCapability: () => null,
     resolveDeploySizing, sizingConfigFrom,
   });
-  vm.runInContext(["executeTool", "executeToolUnlocked", "runSafetyChecks", "stopLossClosePreflight", "evaluateStopLossClosePreflight",
+  vm.runInContext(["executeTool", "executeWithContext", "executeToolUnlocked", "runSafetyChecks", "stopLossClosePreflight", "evaluateStopLossClosePreflight",
     "isStructuredStopLossClose", "stopLossPreflightOutcome", "getObservationTime", "getStructuredGuardBranches",
     "isCanonicalGuardCloseRequest", "isCompleteFreshScan", "guardPreflightOutcome", "evaluateGuardClosePreflight",
     "guardClosePreflight", "finiteNumber"].map(name => extract(name, executor)).join("\n"), h.context);

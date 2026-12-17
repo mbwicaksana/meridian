@@ -6,7 +6,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "url";
 import { agentLoop } from "./deterministic-runtime.js";
 import { buildPnlTickSnapshot, log, logSnapshot, writeGuardEvent } from "./logger.js";
-import { getMyPositions, closePosition, getActiveBin, getWalletAddress, getExposureEntryAdmissionStatus, reconcileExposureAdmission, reconcilePendingCloseAccounting, applyLiveDeployReservations, selectPositionProtectionScan, isCurrentProtectionObservation } from "./tools/dlmm.js";
+import { getMyPositions, trackedPositionIdentity, getActiveBin, getWalletAddress, getExposureEntryAdmissionStatus, reconcileExposureAdmission, reconcilePendingCloseAccounting, applyLiveDeployReservations, selectPositionProtectionScan, isCurrentProtectionObservation } from "./tools/dlmm.js";
+import { walletWriter, exitPriority } from "./wallet-write.js";
 import { findExposureAttemptByPosition, getLiveReservationSummary, loadExposureLedger } from "./base-mint-exposures.js";
 import { getWalletBalances } from "./tools/wallet.js";
 import { assertCandidateGenerationCurrent, degenScore, getLaunchpadRejectReason, getTopCandidates, invalidateDiscoveryCache } from "./tools/screening.js";
@@ -33,7 +34,7 @@ import {
   createLiveMessage,
 } from "./telegram.js";
 import { generateBriefing } from "./briefing.js";
-import { buildPortfolioSnapshot, formatPortfolioReport, validatePortfolioSnapshot } from "./portfolio-report.js";
+import { buildPortfolioSnapshot, formatPortfolioReport, validatePortfolioSnapshot, partialPortfolioReport } from "./portfolio-report.js";
 import { getLastBriefingDate, setLastBriefingDate, getPortfolioReportSnapshot, setPortfolioReportSnapshot, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPendingCloseTrigger, updateLowestPnlObservation, updatePnlAndCheckExits, pruneClosedPositions, trackPosition, repairTrackedDeployMetadata, confirmPeak, confirmPeakV215, evaluateTrailingExitV215, evaluateDirectTPV215, migrateLegacyPeaks, clearCloseIntent, registerExitSignal, registerStopLossObservation, isClaimCooldownActive, claimCooldownRemaining, mutateFarBelowWatch, readValidatedFarBelowWatch, FAR_BELOW_STATE_DEFAULTS } from "./state.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getActiveBaseMintCooldowns, flushSnapshotsToDisk } from "./pool-memory.js";
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
@@ -64,6 +65,8 @@ const _positiveExitEpisodes = new Map();
 const _positiveExitGraceEpisodes = new Map();
 
 function repairPositionFromExposure(position, wallet) {
+  const current = getTrackedPosition(position.position);
+  if (current?.exposure_attempt_id && current.exposure_ledger_revision && current.base_mint && current.age_sizing_policy_id) return false;
   const exposure = findExposureAttemptByPosition({ wallet, positionAddress: position.position });
   if (exposure?.status !== "confirmed" && exposure?.status !== "partial_liquidity") return false;
   const entryProvenance = exposure.entry_provenance ?? {};
@@ -278,7 +281,7 @@ const flipEvidence=new Map();
 const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletSnapshots({
   file: new URL("./wallet-snapshots.json", import.meta.url),
   observe: async () => {
-    if (_entryBusy || config.dryRun) return { status: "unavailable" };
+    if (_entryBusy || walletWriter.busy || config.dryRun) return { status: "unavailable" };
     _entryBusy = true;
     try {
       const before = await getMyPositions({ force: true, silent: true });
@@ -289,6 +292,7 @@ const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletS
       const { getPrimaryRpcConnection } = await import("./tools/rpc.js");
       const lamports = await getPrimaryRpcConnection().getBalance(new PublicKey(wallet), "finalized");
       const after = await getMyPositions({ force: true, silent: true });
+      if (walletWriter.busy) return { status: "unavailable" };
       if (after.complete !== true || !Array.isArray(after.positions) || after.wallet !== wallet || before.wallet !== wallet) return { status: "unavailable" };
       if (after.positions.length) return { status: "open_positions" };
       return { status: "ready", wallet, lamports };
@@ -305,6 +309,9 @@ let _accountingRecoveryPromise = null;
 const _accountingRecoverySuppressed = new Set();
 const _closeInFlightPositions = new Set();
 const _closeReconciliationPending = new Map();
+const _confirmedStops = new Map();
+let _pnlPollBusy = false;
+let _cronGeneration = 0;
 const _opportunityReplay = new Map();
 const _opportunityCompletions = new Set();
 
@@ -615,17 +622,19 @@ function shouldUsePnlRecheck() {
   return !config.api.lpAgentRelayEnabled;
 }
 
+let briefingBusy = false;
 async function runBriefing() {
+  if (briefingBusy || !telegramEnabled() || getLastBriefingDate() === new Date().toISOString().slice(0,10)) return;
+  briefingBusy = true;
   log("cron", "Starting morning briefing");
   try {
     const briefing = await generateBriefing();
-    if (telegramEnabled()) {
-      await sendHTML(briefing);
-    }
+    const result = await sendHTML(briefing);
+    if (result?.ok !== true || !result.result?.message_id) throw new Error('Telegram did not confirm briefing delivery');
     setLastBriefingDate();
   } catch (error) {
     log("cron_error", `Morning briefing failed: ${error.message}`);
-  }
+  } finally { briefingBusy = false; }
 }
 
 /**
@@ -657,13 +666,20 @@ async function runPortfolioReport() {
       getWalletBalances(),
       getMyPositions({ force: true, silent: true }),
     ]);
+    const partial = partialPortfolioReport(walletBalance, positionScan);
+    if (partial) {
+      const delivery = await sendHTML(partial);
+      if (delivery?.ok !== true || !delivery.result?.message_id) throw new Error('Telegram did not confirm partial report delivery');
+      log('cron', 'Daily Wallet Report delivered — partial valuation; baseline retained');
+      return;
+    }
     const snapshot = buildPortfolioSnapshot(walletBalance, positionScan);
     const storedPrevious = getPortfolioReportSnapshot(snapshot.wallet);
     const previous = storedPrevious == null ? null : validatePortfolioSnapshot(storedPrevious);
     if (storedPrevious != null && !previous) throw new Error("Previous portfolio report snapshot is invalid");
     if (previous && previous.wallet !== snapshot.wallet) throw new Error("Previous portfolio report snapshot belongs to another wallet");
     const delivery = await sendHTML(formatPortfolioReport(snapshot, previous));
-    if (delivery?.ok !== true) throw new Error("Telegram did not confirm report delivery");
+    if (delivery?.ok !== true || !delivery.result?.message_id) throw new Error("Telegram did not confirm report delivery");
     setPortfolioReportSnapshot(snapshot);
     log("cron", `Daily Wallet Report delivered — total=$${snapshot.total_value_usd.toFixed(2)} (${snapshot.total_sol_equivalent.toFixed(4)} SOL-eq)`);
   } catch (error) {
@@ -705,9 +721,13 @@ function buildScreeningBlackoutReport(decision, block) {
 
 
 function stopCronJobs() {
+  ++_cronGeneration;
+  flipEvidence.clear();
+  _confirmedStops.clear();
   for (const task of _cronTasks) task.stop();
   if (_cronTasks._cycleDispatchWatchdogInterval) clearInterval(_cronTasks._cycleDispatchWatchdogInterval);
   if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval);
+  if (_cronTasks._flipAuditInterval) clearInterval(_cronTasks._flipAuditInterval);
   if (_cronTasks._opportunityPollInterval) clearInterval(_cronTasks._opportunityPollInterval);
   if (_cronTasks._smartWalletRefreshRetryTimer) clearTimeout(_cronTasks._smartWalletRefreshRetryTimer);
   if (_smartWalletRefreshRetryTimer) clearTimeout(_smartWalletRefreshRetryTimer);
@@ -718,6 +738,8 @@ function stopCronJobs() {
 export function buildTriggerSnapshot(position, action = null, trackedOverride = null) {
   if (!position) return null;
   const tracked = trackedOverride ?? getTrackedPosition(position.position);
+  const solMode = (position.pnl_currency ?? (config.management.solMode ? 'SOL' : 'USD')) === 'SOL';
+  const missing = position.deposits_missing_raw || position.price_missing_raw || position.pnl_fallback;
   return {
     snapshot_schema_version: 1,
     trigger_id: action?.trigger_id ?? null,
@@ -738,15 +760,17 @@ export function buildTriggerSnapshot(position, action = null, trackedOverride = 
     trigger_episode_id: action?.episode_id ?? tracked?.far_below_episode_id ?? null,
     trigger_range_signature: action?.range_signature ?? tracked?.far_below_range_signature ?? null,
     trigger_config_revision: action?.config_revision ?? tracked?.far_below_config_revision ?? null,
-    trigger_pnl_pct: position.pnl_pct ?? null,
-    trigger_pnl_usd: position.pnl_usd ?? null,
+    trigger_pnl_pct: missing ? null : position.pnl_pct ?? null,
+    trigger_pnl_usd: missing ? null : position.pnl_true_usd ?? (solMode ? null : position.pnl_usd ?? null),
+    trigger_pnl_sol: missing ? null : position.pnl_sol ?? (solMode ? position.pnl_usd ?? null : null),
+    trigger_pnl_currency: solMode ? 'SOL' : 'USD',
     trigger_pnl_pct_derived: position.pnl_pct_derived ?? null,
     trigger_pnl_pct_diff: position.pnl_pct_diff ?? null,
     trigger_pnl_pct_suspicious: !!position.pnl_pct_suspicious,
-    trigger_position_value_usd: position.total_value_true_usd ?? position.total_value_usd ?? null,
-    trigger_total_value_usd: position.total_value_true_usd ?? position.total_value_usd ?? null,
-    trigger_unclaimed_fees_usd: position.unclaimed_fees_true_usd ?? position.unclaimed_fees_usd ?? null,
-    trigger_collected_fees_usd: position.collected_fees_true_usd ?? position.collected_fees_usd ?? null,
+    trigger_position_value_usd: position.total_value_true_usd ?? (solMode ? null : position.total_value_usd ?? null),
+    trigger_total_value_usd: position.total_value_true_usd ?? (solMode ? null : position.total_value_usd ?? null),
+    trigger_unclaimed_fees_usd: position.unclaimed_fees_true_usd ?? (solMode ? null : position.unclaimed_fees_usd ?? null),
+    trigger_collected_fees_usd: position.collected_fees_true_usd ?? (solMode ? null : position.collected_fees_usd ?? null),
     trigger_fee_per_tvl_24h: position.fee_per_tvl_24h ?? null,
     trigger_peak_pnl_pct: position.tracked_peak_pnl_pct ?? tracked?.peak_pnl_pct ?? null,
     trigger_pending_peak_pnl_pct: tracked?.pending_peak_pnl_pct ?? null,
@@ -827,6 +851,46 @@ function isTakeProfitSpikeBlocked(position, tracked) {
   return Math.abs(currentPnlPct - baseline) > threshold;
 }
 
+// A scan and a write may span several polls. Bind even a complete scan to
+// its original position, just like a protection-only observation.
+function bindExitObservation(p, wallet) {
+  if (_closeInFlightPositions.has(p.position) || walletWriter.closing(p.position) || _closeReconciliationPending.has(p.position)) return null;
+  const tracked = getTrackedPosition(p.position);
+  if (!tracked || tracked.closed || tracked.owner_wallet !== wallet || tracked.pool !== p.pool) return null;
+  const observation = { ...p, protection_lifecycle_identity: p.protection_lifecycle_identity ?? trackedPositionIdentity(tracked) };
+  return isCurrentProtectionObservation(observation) ? observation : null;
+}
+
+function releaseUnusedExit(p) {
+  const current = getTrackedPosition(p.position);
+  if (current?.close_intent_active && !_closeInFlightPositions.has(p.position) &&
+      trackedPositionIdentity(current) === p.protection_lifecycle_identity) clearCloseIntent(p.position);
+}
+
+// Retain a confirmation, never a deferred transaction. Each new tick must
+// still prove the same lifecycle and loss; executor always refreshes once more.
+function prioritizeConfirmedStop(p, action) {
+  const held = _confirmedStops.get(p.position);
+  const threshold = config.management.stopLossPct;
+  const observed = Date.parse(p.source_observed_at);
+  if (action?.exit_action === 'STOP_LOSS') {
+    _confirmedStops.set(p.position, { identity: p.protection_lifecycle_identity, threshold, observed });
+    walletWriter.prioritizeStop();
+    return action;
+  }
+  if (!held) return action;
+  if (held.identity !== p.protection_lifecycle_identity || held.threshold !== threshold ||
+      !Number.isFinite(observed) || Math.abs(observed - held.observed) > 15_000 || !p.source_observation_id ||
+      !Number.isFinite(p.pnl_pct) || p.pnl_pct > threshold || p.price_missing_raw || p.deposits_missing_raw ||
+      p.pnl_fallback || p.valuation_complete === false) {
+    _confirmedStops.delete(p.position);
+    return action;
+  }
+  walletWriter.prioritizeStop();
+  return { action:'CLOSE', rule:'exit', exit_action:'STOP_LOSS', caller:'fresh_deferred_stop',
+    reason:`Stop loss: PnL ${p.pnl_pct.toFixed(2)}% <= ${threshold}%` };
+}
+
 async function executeManagementActions(actionPositions, actionMap, { liveMessage = null, cur = "$" } = {}) {
   const lines = [];
   const instructionPositions = [];
@@ -853,11 +917,11 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         lines.push(`${displayPair}: close skipped — position close already in flight`);
         continue;
       }
-      _closeInFlightPositions.add(p.position);
       const reason = act.reason || (act.rule ? `Rule ${act.rule}` : "rule close");
-      const trigger_snapshot = buildTriggerSnapshot(p, act);
+      _closeInFlightPositions.add(p.position);
       try {
-        await liveMessage?.toolStart("close_position");
+        const trigger_snapshot = buildTriggerSnapshot(p, act);
+        if (liveMessage) await liveMessage.toolStart("close_position");
         if (p.protection_lifecycle_identity !== undefined && !isCurrentProtectionObservation(p)) {
           lines.push(`${displayPair}: close BLOCKED - protection lifecycle changed`);
           continue;
@@ -874,10 +938,13 @@ async function executeManagementActions(actionPositions, actionMap, { liveMessag
         lines.push(ok ? `${displayPair}: closed (${reason})` : formatCloseExecutionResult(displayPair, reason, res));
       } finally {
         _closeInFlightPositions.delete(p.position);
-        if (p.protection_lifecycle_identity === undefined || isCurrentProtectionObservation(p)) clearCloseIntent(p.position);
+        // Submission can outlive the observation's freshness. Only the same
+        // lifecycle owns the intent, even after a long failed confirmation.
+        if (p.protection_lifecycle_identity === undefined || trackedPositionIdentity(getTrackedPosition(p.position)) === p.protection_lifecycle_identity) clearCloseIntent(p.position);
       }
     } else if (act.action === "CLAIM") {
       await liveMessage?.toolStart("claim_fees");
+      if (shutdownStarted || walletWriter.busy || !isCurrentProtectionObservation(p)) continue;
       const res = await executeTool("claim_fees", { position_address: p.position }).catch((e) => ({ error: e.message }));
       const ok = res?.success !== false && !res?.error && !res?.blocked;
       await liveMessage?.toolFinish("claim_fees", res, ok);
@@ -959,17 +1026,13 @@ export function confirmAutomaticStopLoss({ productionPosition: position, scanMet
     scanMetadata._wideRangeIncomplete !== true;
   const pnlPct = position?.pnl_pct;
   const threshold = stopLossPct;
-  const reliable = !!sourceObservationId && !!sourceObservedAt && !!scanId && completeScan;
+  const reliable = !!sourceObservationId && !!sourceObservedAt && !!scanId && completeScan &&
+    !position.deposits_missing_raw && !position.deposits_missing && !position.pnl_fallback;
   // v2.2.8: suppress SL confirmation when price feed failed — do not let
   // fabricated pnl_pct accumulate toward the two-tick confirmation.
-  const priceMissingThisTick = position?.price_missing_raw === true
+  const priceMissingThisTick = position?.price_missing_raw === true || position?.price_missing === true
     || position?.valuation_complete === false;
-  const pnlSuspiciousThisTick = !!position?.pnl_pct_suspicious;
-  if (config.management.stopLossSuppressPriceFailure === true
-    && pnlSuspiciousThisTick
-    && priceMissingThisTick
-    && Number.isFinite(Number(pnlPct))
-    && Number(pnlPct) <= -90) {
+  if (config.management.stopLossSuppressPriceFailure === true && priceMissingThisTick) {
     return null;
   }
   const confirmation = registerStopLossObservation(position?.position, {
@@ -1051,7 +1114,7 @@ export async function runManagementCycle({ silent = false } = {}) {
       repairPositionFromExposure(p, livePositions.wallet);
     }
 
-    const positionData = positions.map((p) => {
+    const positionData = positions.map(p => bindExitObservation(p, livePositions.wallet)).filter(Boolean).map((p) => {
       recordPositionSnapshot(p.pool, p);
       const staleFields = getStalePositionFields(p);
       const observation = {
@@ -1084,12 +1147,12 @@ export async function runManagementCycle({ silent = false } = {}) {
 
       // Stop loss is NOT routed through positive-exit gate
       const exit = updatePnlAndCheckExits(p.position, p, config.management);
-      const confirmedStopLoss = confirmAutomaticStopLoss({
+      const confirmedStopLoss = prioritizeConfirmedStop(p, confirmAutomaticStopLoss({
         productionPosition: p,
         scanMetadata: protectionScan,
         caller: "scheduled_management",
         exit,
-      });
+      }));
       if (confirmedStopLoss) {
         priorityExitMap.set(p.position, confirmedStopLoss);
         log("state", `Exit alert for ${p.pair}: ${confirmedStopLoss.reason}`);
@@ -1153,7 +1216,7 @@ export async function runManagementCycle({ silent = false } = {}) {
       const val = config.management.solMode ? `◎${p.total_value_usd ?? "?"}` : `$${p.total_value_usd ?? "?"}`;
       const unclaimed = config.management.solMode ? `◎${p.unclaimed_fees_usd ?? "?"}` : `$${p.unclaimed_fees_usd ?? "?"}`;
       const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : act.action;
-      const pnlDisplay = "$" + (p.pnl_usd ?? 0).toFixed(2);
+      const pnlDisplay = p.deposits_missing_raw ? "n/a" : config.management.solMode ? `◎${(p.pnl_usd ?? 0).toFixed(4)}` : `$${(p.pnl_usd ?? 0).toFixed(2)}`;
       let line = `**${p.display_pair}** | Age: ${p.age_minutes ?? "?"}m | Val: ${val} | Unclaimed: ${unclaimed} | PnL: ${pnlDisplay} (${p.pnl_pct ?? "?"}%) | Yield: ${p.fee_per_tvl_24h ?? "?"}% | ${inRange} | ${statusLabel}`;
       if (p.data_source_stale) {
         line += `\n⚠ DATA SOURCE STALE: missing ${p.data_source_missing_fields.join(", ")} (PnL API unavailable, portfolio fallback only)`;
@@ -1187,10 +1250,15 @@ export async function runManagementCycle({ silent = false } = {}) {
     ].filter(Boolean).join("\n\n");
 
     // ── Call LLM only if action needed ──────────────────────────────
-    const actionPositions = positionData.filter(p => {
-      const a = actionMap.get(p.position);
-      return a.action !== "STAY";
-    });
+    // Execute at most one close from this scan. Never replay another position's
+    // old decision after a slow settlement; the fast poll will reevaluate it.
+    const ranked = positionData.filter(p => actionMap.get(p.position).action !== 'STAY')
+      .sort((a,b) => exitPriority(actionMap.get(a.position)) - exitPriority(actionMap.get(b.position)));
+    const wantsClose = actionMap.get(ranked[0]?.position)?.action === 'CLOSE';
+    const actionPositions = shutdownStarted || (wantsClose ? !walletWriter.canClose : walletWriter.busy) ? [] :
+      wantsClose ? ranked.slice(0, 1) : ranked;
+    for (const p of ranked) if (!actionPositions.includes(p)) releaseUnusedExit(p);
+    for (const p of actionPositions) _confirmedStops.delete(p.position);
 
     if (actionPositions.length > 0) {
       const content = await executeManagementActions(actionPositions, actionMap, { liveMessage, cur });
@@ -1944,7 +2012,9 @@ export function startCronJobs() {
     screening: performance.now(),
   };
 
+  const generation = _cronGeneration;
   const dispatchManagement = async () => {
+    if (shutdownStarted || generation !== _cronGeneration) return;
     dispatchHeartbeat.management = performance.now();
     if (_managementBusy) return;
     timers.managementLastRun = Date.now();
@@ -1952,14 +2022,29 @@ export function startCronJobs() {
   };
 
   const dispatchScreening = (caller = "scheduled") => {
+    if (shutdownStarted || generation !== _cronGeneration) return;
     dispatchHeartbeat.screening = performance.now();
     return runScreeningCycle({ caller });
   };
 
-  const mgmtTask = cron.schedule(`*/${Math.max(1, config.schedule.managementIntervalMin)} * * * *`, () => dispatchManagement());
+  // node-cron otherwise loses the entire cycle when synchronous I/O crosses
+  // second zero. Coalesce delayed callbacks; never replay a backlog of orders.
+  const scheduled = (label, run) => {
+    let last = -1;
+    return due => {
+      const at = Math.floor(due.getTime()/60_000)*60_000;
+      const drift = Date.now() - at;
+      if (at <= last || drift >= 60_000 || drift < 0) return;
+      last = at;
+      if (drift > 1000) log('cron', `${label} dispatch delayed by ${drift}ms`);
+      return run();
+    };
+  };
+  const catchUp = { recoverMissedExecutions: true };
+  const mgmtTask = cron.schedule(`*/${Math.max(1, config.schedule.managementIntervalMin)} * * * *`, scheduled('Management', () => dispatchManagement()), catchUp);
 
   const screeningCron = buildScreeningCron(config.schedule.screeningIntervalMin, config.schedule.screeningOffsetMin);
-  const screenTask = cron.schedule(screeningCron, () => dispatchScreening());
+  const screenTask = cron.schedule(screeningCron, scheduled('Screening', () => dispatchScreening()), { ...catchUp });
 
   const healthTask = cron.schedule(`0 * * * *`, async () => {
     if (_healthBusy) return;
@@ -1981,7 +2066,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
   // Morning Briefing at 8:00 AM UTC+7 (1:00 AM UTC)
   const briefingTask = cron.schedule(`0 1 * * *`, async () => {
     await runBriefing();
-  }, { timezone: 'UTC' });
+  }, { timezone: 'UTC', recoverMissedExecutions: true });
 
   // Every 6h — catch up if briefing was missed (agent restart, crash, etc.)
   const briefingWatchdog = cron.schedule(`0 */6 * * *`, async () => {
@@ -1990,7 +2075,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
 
   const portfolioReportTask = cron.schedule(`55 23 * * *`, async () => {
     await runPortfolioReport();
-  }, { timezone: "Asia/Jakarta" });
+  }, { timezone: "Asia/Jakarta", recoverMissedExecutions: true });
 
   const refreshEveryHours = Math.max(1, Math.round(Number(config.smartWalletRefresh?.cronHours ?? 6)));
   _smartWalletRefreshRetryTimer = null;
@@ -2032,28 +2117,28 @@ Summarize the current portfolio health, total fees earned, and performance of al
 
   // Fast PnL poller — updates peak/exit state between management cycles, no LLM.
   // Interval is config.pnl.pollIntervalSec (default 3s).
-  let _pnlPollBusy = false;
   const auditError=e=>log('cron_error',`Flip audit retry: ${e.code??e.name}`);
   const audit=async()=>{
     if(shutdownStarted)return;
     try{await reconcileFlips(flipRpc(),flipHistoryRoot,msg=>{log('flip',msg);sendMessage(msg).catch(()=>{});},auditError);}
     catch(e){auditError(e);}
   };
-  setInterval(audit,10000).unref();
+  const flipAuditInterval = setInterval(audit,10000).unref();
   void audit();
   const pnlPollIntervalSec = Math.max(1, Number(config.pnl?.pollIntervalSec ?? 3));
   const pnlPollIntervalMs = pnlPollIntervalSec * 1000;
   const pnlPollInterval = setInterval(async () => {
-    if (_managementBusy || _pnlPollBusy) return;
+    if (_pnlPollBusy || shutdownStarted || generation !== _cronGeneration) return;
     // Include sync-auto-closed records so rediscovery can restore monitoring.
-    if (getTrackedPositions(false, getWalletAddress()).length === 0) return;
-    reloadManagementConfig();
     _pnlPollBusy = true;
     try {
+      if (getTrackedPositions(false, getWalletAddress()).length === 0) return;
+      reloadManagementConfig();
       const result = await getMyPositions({ force: true, silent: true }).catch((e) => {
         log("cron_error", `getMyPositions failed in PnL poller: ${e?.message || e}`);
         return null;
       });
+      if (shutdownStarted || generation !== _cronGeneration) return;
       if (result) writeLivePositions(result.positions);
       const protectionScan = selectPositionProtectionScan(result);
       // A missing position or a failed scan revokes authorization for in-flight rebroadcasts.
@@ -2066,13 +2151,19 @@ Summarize the current portfolio health, total fees earned, and performance of al
       }
 
       const pollTickId = `${Date.now()}-${++_pnlSnapshotSequence}`;
-      for (const p of protectionScan.positions) {
-        if (p.protection_lifecycle_identity !== undefined && !isCurrentProtectionObservation(p)) continue;
-        repairPositionFromExposure(p, result.wallet);
+      const exits = [];
+      for (const raw of protectionScan.positions) {
+        if (_closeInFlightPositions.has(raw.position) || walletWriter.closing(raw.position) || _closeReconciliationPending.has(raw.position)) continue;
+        try { repairPositionFromExposure(raw, result.wallet); }
+        catch (error) { log('state_warn', `Exposure repair unavailable for ${raw.position}: ${error.code ?? error.name}`); }
+        const p = bindExitObservation(raw, result.wallet);
+        if (!p) continue;
         p.pnl_tick_id = pollTickId;
         recordPositionSnapshot(p.pool, p);
         const confirmTicks = Math.max(1, Number(config.pnl?.confirmTicks ?? 2));
-        const { priorityExit, deferredExit, positiveExit } = evaluatePnlPollPosition(p, protectionScan, pollTickId, inClaimCooldown, confirmTicks);
+        const evaluated = evaluatePnlPollPosition(p, protectionScan, pollTickId, inClaimCooldown, confirmTicks);
+        const { deferredExit, positiveExit } = evaluated;
+        const priorityExit = inClaimCooldown ? null : prioritizeConfirmedStop(p, evaluated.priorityExit);
         const pnlSnapshot = buildPnlTickSnapshot(p, getTrackedPosition(p.position), pollTickId, {}, positiveExit);
         logSnapshot(pnlSnapshot);
         try{recordFlipTick(getTrackedPosition(p.position),pnlSnapshot,config.gradualBidAskFlip);}catch(e){auditError(e);}
@@ -2104,14 +2195,14 @@ Summarize the current portfolio health, total fees earned, and performance of al
           ? true
           : registerExitSignal(p.position, signal, confirmTicks).fire;
         const c=config.gradualBidAskFlip;
-        if(!signal&&c?.mode==='live'&&!config.dryRun&&!p.price_missing_raw){
+        if(!signal&&c?.mode==='live'&&!config.dryRun&&!p.price_missing_raw&&!p.deposits_missing_raw&&!p.pnl_fallback){
           const tracked=getTrackedPosition(p.position);
           if(tracked&&!tracked.closed){
             flipEvidence.set(p.position,pnlSnapshot);
             const current=()=>{
               const latest=getTrackedPosition(p.position);
               const evidence=flipEvidence.get(p.position);
-              return !shutdownStarted&&!config.dryRun&&config.gradualBidAskFlip?.mode==='live'&&
+              return generation===_cronGeneration&&!shutdownStarted&&!walletWriter.busy&&!walletWriter.emergency&&!config.dryRun&&config.gradualBidAskFlip?.mode==='live'&&
                 !_managementBusy&&!_entryBusy&&!isClaimCooldownActive()&&!_closeInFlightPositions.has(p.position)&&
                 !_closeReconciliationPending.has(p.position)&&latest?.deployed_at===tracked.deployed_at&&latest.closed===false&&
                 latest.owner_wallet===tracked.owner_wallet&&latest.pool===tracked.pool&&latest.lifecycle_generation===tracked.lifecycle_generation&&
@@ -2126,23 +2217,25 @@ Summarize the current portfolio health, total fees earned, and performance of al
         }
         if (!signal || !fire) continue;
 
-        _managementBusy = true;
-        try {
-          const actMap = new Map([[p.position, closeAction]]);
-          log("state", `[PnL poll] ${signal} confirmed (${confirmTicks} ticks): ${p.pair} — ${reason} — closing directly`);
-          const rpt = await executeManagementActions([p], actMap, {});
-          log("state", `[PnL poll] ${p.pair}: ${rpt || "closed"}`);
-          if (typeof rpt === "string" && (rpt.includes("close FAILED") || rpt.includes("close BLOCKED"))) {
-            sendMessage(`⚠️ Critical close failed for ${p.pair}\nReason: ${reason}\n${rpt}`).catch(() => {});
-          }
-        } catch (e) {
-          log("cron_error", `Poll-triggered close failed: ${e.message}`);
-          sendMessage(`⚠️ Critical close crashed for ${p.pair}\nReason: ${reason}\nError: ${e.message}`).catch(() => {});
-        } finally {
-          _managementBusy = false;
-        }
-        break;
+        exits.push({ p, closeAction, signal, reason, confirmTicks });
       }
+      exits.sort((a,b) => exitPriority(a.closeAction) - exitPriority(b.closeAction));
+      const next = walletWriter.canClose ? exits.shift() : null;
+      for (const deferred of exits) releaseUnusedExit(deferred.p);
+      if (!next) return;
+      const { p, closeAction, signal, reason, confirmTicks } = next;
+      _confirmedStops.delete(p.position);
+      log("state", `[PnL poll] ${signal} confirmed (${confirmTicks} ticks): ${p.pair} — ${reason} — closing directly`);
+      // executeManagementActions acquires the per-position lock synchronously.
+      void executeManagementActions([p], new Map([[p.position, closeAction]])).then(rpt => {
+        log("state", `[PnL poll] ${p.pair}: ${rpt || "closed"}`);
+        if (/close (FAILED|BLOCKED)/.test(rpt)) sendMessage(`⚠️ Critical close failed for ${p.pair}\nReason: ${reason}\n${rpt}`).catch(() => {});
+      }).catch(e => {
+        log("cron_error", `Poll-triggered close failed: ${e.message}`);
+        sendMessage(`⚠️ Critical close crashed for ${p.pair}\nReason: ${reason}\nError: ${e.message}`).catch(() => {});
+      });
+    } catch (error) {
+      log('cron_error', `PnL observation failed: ${error.message}`);
     } finally {
       _pnlPollBusy = false;
     }
@@ -2159,7 +2252,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
     }
     if (now - dispatchHeartbeat.screening >= screeningStaleAfterMs) {
       log("cron_warn", `Screening scheduler silent for ${Math.round((now - dispatchHeartbeat.screening) / 1000)}s — watchdog dispatching recovery cycle`);
-      void dispatchScreening("scheduler_watchdog").catch((error) => log("cron_error", `Screening watchdog dispatch failed: ${error.message}`));
+      void dispatchScreening("scheduler_watchdog")?.catch((error) => log("cron_error", `Screening watchdog dispatch failed: ${error.message}`));
     }
   }, 30_000);
 
@@ -2167,6 +2260,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
   // Store interval ref so stopCronJobs can clear it
   _cronTasks._cycleDispatchWatchdogInterval = cycleDispatchWatchdogInterval;
   _cronTasks._pnlPollInterval = pnlPollInterval;
+  _cronTasks._flipAuditInterval = flipAuditInterval;
   log("cron", `PnL poller interval: ${(pnlPollIntervalMs / 1000).toFixed(1)}s (config.pnl.pollIntervalSec)`);
   _cronTasks._smartWalletRefreshRetryTimer = _smartWalletRefreshRetryTimer;
   log("cron", `Cycles started — management every ${config.schedule.managementIntervalMin}m, screening every ${config.schedule.screeningIntervalMin}m offset ${config.schedule.screeningOffsetMin}m (${screeningCron}), smart-wallet refresh every ${refreshEveryHours}h`);
@@ -2196,7 +2290,10 @@ async function runPendingCloseRecovery(caller) {
     for (const outcome of result?.outcomes || []) {
       const key = `${outcome.position}:${outcome.close_attempt_id}`;
       if (outcome.retryable === false && !["recorded", "already_recorded"].includes(outcome.outcome)) _accountingRecoverySuppressed.add(key);
-      if (["recorded", "already_recorded"].includes(outcome.outcome)) _accountingRecoverySuppressed.delete(key);
+      if (["recorded", "already_recorded", "released_failed_close"].includes(outcome.outcome)) {
+        _accountingRecoverySuppressed.delete(key);
+        if (_closeReconciliationPending.get(outcome.position) === outcome.close_attempt_id) _closeReconciliationPending.delete(outcome.position);
+      }
     }
     pruneClosedPositionsRetainingPending();
     return result;
@@ -2236,11 +2333,12 @@ let shutdownStarted = false;
 async function shutdown(signal) {
   if (shutdownStarted) return;
   shutdownStarted = true;
+  walletWriter.stop();
   log("shutdown", `Received ${signal}. Shutting down...`);
   stopCronJobs();
   stopPolling();
   const closeDrainDeadline = Date.now() + 45000;
-  while (_closeInFlightPositions.size > 0 && Date.now() < closeDrainDeadline) {
+  while ((_closeInFlightPositions.size > 0 || walletWriter.busy) && Date.now() < closeDrainDeadline) {
     log('shutdown', `Waiting for ${_closeInFlightPositions.size} in-flight close(s)`);
     await new Promise(resolve => setTimeout(resolve, 1000));
   }
@@ -3216,11 +3314,11 @@ async function telegramHandler(msg) {
       if (idx < 0 || idx >= positions.length) { await sendMessage("Invalid number. Use /positions first."); return; }
       const pos = positions[idx];
       await sendMessage(`Closing ${pos.pair}...`);
-      const result = await closePosition({ position_address: pos.position, productivity_close_class: "MANUAL" });
+      const result = await executeTool("close_position", { position_address: pos.position, productivity_close_class: "MANUAL", skip_swap: true });
       if (result.success) {
         const closeTxs = result.close_txs?.length ? result.close_txs : result.txs;
         const claimNote = result.claim_txs?.length ? `\nClaim txs: ${result.claim_txs.join(", ")}` : "";
-        await sendMessage(`✅ Closed ${pos.pair}\nPnL: ${config.management.solMode ? "◎" : "$"}${result.pnl_usd ?? "?"} | close txs: ${closeTxs?.join(", ") || "n/a"}${claimNote}`);
+        await sendMessage(`✅ Closed ${pos.pair}\nPnL: $${result.pnl_usd ?? "?"} | close txs: ${closeTxs?.join(", ") || "n/a"}${claimNote}`);
       } else {
         await sendMessage(`❌ Close failed: ${JSON.stringify(result)}`);
       }
@@ -3236,7 +3334,7 @@ async function telegramHandler(msg) {
       const results = [];
       for (const pos of positions) {
         try {
-          const result = await closePosition({ position_address: pos.position, productivity_close_class: "MANUAL" });
+          const result = await executeTool("close_position", { position_address: pos.position, productivity_close_class: "MANUAL", skip_swap: true });
           results.push(`${pos.pair}: ${result.success ? "closed" : `failed (${result.error || "unknown"})`}`);
         } catch (error) {
           results.push(`${pos.pair}: failed (${error.message})`);
