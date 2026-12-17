@@ -555,6 +555,7 @@ export function trackPosition({
     // v2.1.15: reset positive-exit authority state on lifecycle change
     existing.peak_authority_version = null;
     existing.lifecycle_generation = (existing.lifecycle_generation ?? 0) + 1;
+    delete existing.close_fee_retry;
     existing.close_intent_active = false;
     existing.pending_direct_tp_confirm_count = 0;
     existing.pending_direct_tp_started_at = null;
@@ -973,6 +974,25 @@ function pushEvent(state, event) {
   }
 }
 
+// A retry is a fee hint only. It never carries authority to send a transaction.
+export function setCloseFeeRetry(expected, retry) {
+  const state = load();
+  const pos = state.positions[expected.position];
+  if (!pos || pos.closed || ['position','pool','owner_wallet','deployed_at','lifecycle_generation','exposure_attempt_id']
+      .some(key => (pos[key] ?? null) !== (expected[key] ?? null)) ||
+      pos.bin_range?.min !== expected.bin_range?.min || pos.bin_range?.max !== expected.bin_range?.max) return false;
+  if (retry == null) {
+    if (!pos.close_fee_retry || pos.close_fee_retry.signature !== expected.close_fee_retry?.signature) return false;
+    delete pos.close_fee_retry;
+  } else {
+    if (!Number.isSafeInteger(retry.microLamports) || retry.microLamports <= 0 || !retry.kind || !retry.signature) return false;
+    if (pos.close_fee_retry?.signature === retry.signature) return false;
+    pos.close_fee_retry = { kind: retry.kind, microLamports: retry.microLamports, signature: retry.signature };
+  }
+  save(state);
+  return true;
+}
+
 /**
  * Mark a position as closed.
  */
@@ -1006,6 +1026,7 @@ export function recordClose(position_address, reason, expectedTracked = null) {
   }
 
   pos.closed = true;
+  delete pos.close_fee_retry;
   pos.close_reason = nextReason;
   pos.last_close_trigger = pos.pending_close_trigger || null;
   pos.pending_close_trigger = null;
@@ -2405,6 +2426,7 @@ export async function syncOpenPositions(active_addresses, { isComplete = true, w
         }
       }
       resetStopLossConfirmation(current);
+      delete current.close_fee_retry;
       if (present) {
         current.closed = false;
         current.closed_at = null;

@@ -8,6 +8,8 @@ import { agentLoop } from "./deterministic-runtime.js";
 import { buildPnlTickSnapshot, log, logSnapshot, writeGuardEvent } from "./logger.js";
 import { getMyPositions, trackedPositionIdentity, getActiveBin, getWalletAddress, getExposureEntryAdmissionStatus, reconcileExposureAdmission, reconcilePendingCloseAccounting, applyLiveDeployReservations, selectPositionProtectionScan, isCurrentProtectionObservation } from "./tools/dlmm.js";
 import { walletWriter, exitPriority } from "./wallet-write.js";
+import { closeCondition } from './close-priority.js';
+import { setCloseFeeRetry } from './state.js';
 import { findExposureAttemptByPosition, getLiveReservationSummary, loadExposureLedger } from "./base-mint-exposures.js";
 import { getWalletBalances } from "./tools/wallet.js";
 import { assertCandidateGenerationCurrent, degenScore, getLaunchpadRejectReason, getTopCandidates, invalidateDiscoveryCache } from "./tools/screening.js";
@@ -223,6 +225,7 @@ function coordinatePositiveExit(position, result, peakResult, requiredCount) {
 if (isMain) {
   log("startup", "DLMM LP Agent starting...");
   log("startup", `Mode: ${process.env.DRY_RUN === "true" ? "DRY RUN" : "LIVE"}`);
+  log('startup', `Close priority (micro-lamports/CU): ${JSON.stringify(config.management.adaptiveClosePriorityFee)}`);
   const s = config.screening;
   log("startup", `Pool entry: R=${s.matureTokenRiskGuardEnabled} B=${s.highBaseFeeGuardEnabled} feePriority[${s.feeActiveTvlPriorityMinPct},${s.feeActiveTvlPriorityMaxPct})=${s.feeActiveTvlPriorityEnabled} fee/active-TVL=${s.minFeeActiveTvlRatio}..${s.maxFeeActiveTvlRatio}% age=${s.matureTokenRiskMinAgeHours}h boundary=${s.poolVolumeActiveTvlBoundaryPct}% baseFee=${s.highBaseFeeMinPct}%`);
   log("startup", `Volume ratios: ${JSON.stringify(s.volumeRatioPolicy)} firstExposure=${JSON.stringify(s.firstExposureSizing)} invalid=${s.entryPolicyInvalid}`);
@@ -858,7 +861,12 @@ function bindExitObservation(p, wallet) {
   const tracked = getTrackedPosition(p.position);
   if (!tracked || tracked.closed || tracked.owner_wallet !== wallet || tracked.pool !== p.pool) return null;
   const observation = { ...p, protection_lifecycle_identity: p.protection_lifecycle_identity ?? trackedPositionIdentity(tracked) };
-  return isCurrentProtectionObservation(observation) ? observation : null;
+  if (!isCurrentProtectionObservation(observation)) return null;
+  const retry = tracked.close_fee_retry;
+  if (retry && closeCondition(retry.kind, observation, tracked, config.management) === false) {
+    if (setCloseFeeRetry(tracked, null)) log('close_fee', `${p.position} reset: ${retry.kind} no longer active`);
+  }
+  return observation;
 }
 
 function releaseUnusedExit(p) {

@@ -46,6 +46,35 @@ token. Missing flags remain unknown. Other entry checks, including configured
 ATH limits, still apply. Set `requireOkxRiskCheck` to `true` to require a valid
 risk response even when no positive flag is available.
 
+### Adaptive close priority
+
+`user-config.json` sets the priority price for local DLMM closes, in
+micro-lamports per compute unit. These settings reload with management policy.
+
+```json
+{
+  "adaptiveClosePriorityFee": {
+    "enabled": true,
+    "minMicroLamports": 10000,
+    "stopLossMinMicroLamports": 50000,
+    "maxMicroLamports": 200000,
+    "expiredMultiplier": 2,
+    "percentile": 75
+  }
+}
+```
+
+The initial price is the greater of the applicable floor and the recent RPC
+percentile, capped at 200,000. After finalized expiry, absent signature and
+transaction history, and verification that the same position is still open,
+the next independently authorized close of that kind uses at least twice the
+previous signed price, up to the cap. `enabled: false` disables escalation.
+An unresolved send remains pending. Rebroadcasts reuse the signed bytes at
+0.7, 1.5, then 2.5 second intervals while block height and exit evidence allow.
+Recovery stops further sends but cannot revoke bytes already submitted.
+Closing, replacing the position, or observing that the exit condition ended
+clears the retry price. See `CLOSE_TX` and `CLOSE_FEE` in the agent log.
+
 ## Applying edits
 
 Hot reload is field-specific: inspect reloadUserConfig in config.js rather than

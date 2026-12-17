@@ -1,6 +1,7 @@
 import { ComputeBudgetProgram, PACKET_DATA_SIZE, Transaction } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { setTimeout as delay } from 'node:timers/promises';
+import { closePriceFloor, closePriorityConfig } from './close-priority.js';
 import {
   applyDeployPriorityFee, boundedDeployPriorityFeeObservations, deployWritableAccountKeys,
   selectDeployPriorityFeeMicroLamports, withDeployRpcTimeout,
@@ -33,48 +34,82 @@ export function canCloseAtomically(plan, pool, position, owner, data) {
   } catch { return false; }
 }
 
+function rpcFailure(error) {
+  const message = String(error?.message ?? '');
+  if (/blockhash not found/i.test(message)) return 'blockhash_not_found';
+  if (/minimum context slot/i.test(message)) return 'context_slot_behind';
+  if (/429|too many requests|rate limit/i.test(message)) return 'rate_limited';
+  if (/simulation failed/i.test(message)) return 'simulation_failed';
+  if (/timeout|timed out/i.test(message)) return 'timeout';
+  if (/already (?:been )?processed/i.test(message)) return 'already_processed';
+  return Number.isInteger(error?.code) ? `rpc_${error.code}` : 'transport_error';
+}
+
 async function broadcastClose(connection, tx, [wallet], { minContextSlot, assertCurrent = () => {},
-  sleep = delay, beforeSend = () => {} }) {
+  sleep = delay, beforeSend = () => {}, shouldRebroadcast = () => true, microLamports, onEvent = () => {} }) {
   let raw, signature;
   try {
     assertCurrent();
     tx.sign(wallet);
     raw = tx.serialize();
     signature = bs58.encode(tx.signature);
-    beforeSend(signature, tx.lastValidBlockHeight);
+    beforeSend(signature, tx.lastValidBlockHeight, microLamports);
   } catch (error) { throw Object.assign(error, { beforeBroadcast: true }); }
   const options = { skipPreflight: false, preflightCommitment: 'confirmed', minContextSlot, maxRetries: 0 };
   const rpc = request => withDeployRpcTimeout(request, { timeoutMs: 3500, message: 'Close RPC timeout' });
-  const deadline = Date.now() + 120_000;
+  // A progressing finalized height, not a fixed number of sends, bounds the
+  // retry window. If RPC stalls, leave the signed attempt pending for recovery.
+  let deadline = Date.now() + 120_000, lastHeight = -1, cancelled = false, sends = 0, slotLag = false;
+  const emit = (stage, outcome) => {
+    try { onEvent({ stage, outcome, signature, expiry: tx.lastValidBlockHeight, height: lastHeight < 0 ? null : lastHeight, minContextSlot, sends, microLamports }); }
+    catch { /* telemetry never authorizes a replacement */ }
+  };
   try {
     for (let round = 0; Date.now() < deadline; round++) {
       if (round) {
-        await sleep(round < 5 ? 700 : 1500);
-        const statuses = await rpc(() => connection.getSignatureStatuses([signature], { searchTransactionHistory: true })).catch(() => null);
+        await sleep(slotLag && round === 1 ? 250 : round <= 2 ? 700 : round <= 5 ? 1500 : 2500);
+        const statuses = await rpc(() => connection.getSignatureStatuses([signature], { searchTransactionHistory: true }))
+          .catch(error => { emit('status', rpcFailure(error)); return null; });
         const status = statuses?.value?.[0];
         if (status?.confirmationStatus === 'finalized' || status?.confirmationStatus === 'confirmed') {
-          if (status.err === null) return signature;
+          if (status.err === null) { emit('status', status.confirmationStatus); return signature; }
           if (status.confirmationStatus === 'finalized' && status.err) throw new Error(`Close transaction failed: ${JSON.stringify(status.err)}`);
         }
         if (status !== null) continue;
-        const height = await rpc(() => connection.getBlockHeight('finalized')).catch(() => null);
-        if (!Number.isSafeInteger(height)) continue;
+        const height = await rpc(() => connection.getBlockHeight('finalized'))
+          .catch(error => { emit('height', rpcFailure(error)); return null; });
+        if (!Number.isSafeInteger(height) || height < 0 || height < lastHeight) continue;
+        if (height > lastHeight) { lastHeight = height; deadline = Date.now() + 120_000; }
         if (height > tx.lastValidBlockHeight) {
-          throw Object.assign(new Error(`Signature ${signature} has expired: block height exceeded.`), { finalizedExpiry: true });
+          emit('height','expired');
+          throw Object.assign(new Error(`Signature ${signature} has expired: block height exceeded.`), {
+            finalizedExpiry: true, microLamports, conditionEnded: cancelled,
+          });
         }
-        if (![1, 2, 4, 7, 12].includes(round)) continue;
+        if (cancelled) continue;
+        const valid = shouldRebroadcast();
+        if (valid === false) { cancelled = true; emit('rebroadcast','condition_ended'); }
+        if (valid !== true) continue;
       }
       assertCurrent();
       let accepted;
+      sends++;
       try { accepted = await rpc(() => connection.sendRawTransaction(raw, options)); }
       catch (error) {
+        const failure = rpcFailure(error);
+        emit('send', failure);
+        // A lagging preflight bank may not yet know the fresh hash. Keep the
+        // same signed bytes and context floor instead of chasing a newer slot.
+        slotLag = failure === 'context_slot_behind' || failure === 'blockhash_not_found';
+        if (slotLag) continue;
         // Only the first, explicit RPC simulation rejection proves no send.
         if (!round && !error.signature && !error.txid && !error.tx && /transaction simulation failed/i.test(error.message)) {
           throw Object.assign(error, { beforeBroadcast: true });
         }
         continue;
       }
-      if (accepted !== signature) throw new Error('Close signature mismatch');
+      if (accepted !== signature) { emit('send','signature_mismatch'); throw new Error('Close signature mismatch'); }
+      emit('send','accepted');
     }
     throw new Error('Close confirmation deadline exceeded');
   } catch (error) {
@@ -86,24 +121,44 @@ async function broadcastClose(connection, tx, [wallet], { minContextSlot, assert
 // Refresh SDK-built transactions immediately before signing. Never re-sign an
 // ambiguous submitted transaction: only explicit preflight rejection is retried.
 export async function sendFreshCloseTransaction(connection, transaction, wallet, send = broadcastClose, options = {}) {
-  if (transaction instanceof Transaction && !transaction.instructions.some(i => i.programId.equals(ComputeBudgetProgram.programId) && i.data[0] === 3)) {
-    const fees = await boundedDeployPriorityFeeObservations(() => connection.getRecentPrioritizationFees({
-      lockedWritableAccounts: deployWritableAccountKeys(transaction),
-    }), { timeoutMs: 500 });
-    const original = transaction.instructions;
-    applyDeployPriorityFee(transaction, selectDeployPriorityFeeMicroLamports(fees));
-    if (!fitsPacket(transaction)) transaction.instructions = original;
+  let microLamports;
+  if (transaction instanceof Transaction && !(options.standaloneClaim && transaction.instructions.some(i =>
+    i.programId.equals(ComputeBudgetProgram.programId) && i.data[0] === 3))) {
+    try {
+      const policy = closePriorityConfig(options.policy);
+      const standalone = options.standaloneClaim === true;
+      const fees = await boundedDeployPriorityFeeObservations(() => connection.getRecentPrioritizationFees({
+        lockedWritableAccounts: deployWritableAccountKeys(transaction),
+      }), { timeoutMs: 500 });
+      microLamports = selectDeployPriorityFeeMicroLamports(fees, standalone ? {} : {
+        minimum: closePriceFloor(policy, options.kind, options.retry),
+        maximum: policy.maxMicroLamports, percentile: policy.percentile,
+      });
+      // Replace, rather than stack, any SDK-provided price. Keep its CU limit.
+      const original = transaction.instructions;
+      transaction.instructions = original.filter(i => !i.programId.equals(ComputeBudgetProgram.programId) || i.data[0] !== 3);
+      applyDeployPriorityFee(transaction, microLamports);
+      if (standalone && !fitsPacket(transaction)) transaction.instructions = original;
+    } catch (error) { throw Object.assign(error, { beforeBroadcast:true }); }
   }
   for (let attempt = 0; attempt < 2; attempt++) {
-    const block = await withDeployRpcTimeout(() => connection.getLatestBlockhash(options.minContextSlot ?
-      { commitment: 'confirmed', minContextSlot: options.minContextSlot } : 'confirmed'))
+    const commitment = options.minContextSlot ? { commitment: 'confirmed', minContextSlot: options.minContextSlot } : 'confirmed';
+    const contextual = typeof connection.getLatestBlockhashAndContext === 'function';
+    const response = await withDeployRpcTimeout(() => contextual ? connection.getLatestBlockhashAndContext(commitment)
+      : connection.getLatestBlockhash(commitment))
       .catch(error => { throw Object.assign(error, { beforeBroadcast: true }); });
+    const block = contextual ? response?.value : response;
+    const minContextSlot = contextual ? response?.context?.slot : options.minContextSlot;
+    if ((contextual && (!Number.isSafeInteger(minContextSlot) || minContextSlot < (options.minContextSlot ?? 1))) ||
+        !block?.blockhash || !Number.isSafeInteger(block.lastValidBlockHeight) || block.lastValidBlockHeight <= 0) {
+      throw Object.assign(new Error('Invalid close blockhash or expiry'), {beforeBroadcast:true});
+    }
     transaction.recentBlockhash = block.blockhash;
     transaction.lastValidBlockHeight = block.lastValidBlockHeight;
     transaction.feePayer = wallet.publicKey;
     transaction.signatures = [];
     try {
-      return await send(connection, transaction, [wallet], { ...options, commitment: "confirmed", preflightCommitment: "confirmed" });
+      return await send(connection, transaction, [wallet], { ...options, minContextSlot, microLamports, commitment: "confirmed", preflightCommitment: "confirmed" });
     } catch (error) {
       const message = String(error?.message || "").toLowerCase();
       if (attempt === 0 && !error.signature && !error.txid && !error.tx &&

@@ -1837,6 +1837,7 @@ async function runSafetyChecks(name, args, deployContext = {}) {
           preflight,
         };
       }
+      deployContext.stopLoss = true;
       return { pass: true };
     }
 

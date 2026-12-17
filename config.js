@@ -1,5 +1,6 @@
 import fs from "fs";
 import { recoveryGuardConfig } from "./recovery-guard.js";
+import { closePriorityConfig } from './close-priority.js';
 import { ENTRY_DEFAULTS } from './pool-entry-policy.js';
 import { volumePolicy } from './volume-shadow.js';
 import { normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
@@ -370,6 +371,7 @@ export const config = {
   // ─── Position Management ────────────────
   management: {
     ...recoveryGuardConfig(u),
+    adaptiveClosePriorityFee: closePriorityConfig(u.adaptiveClosePriorityFee),
     minClaimAmount:        u.minClaimAmount        ?? 100,
     autoSwapAfterClaim:    u.autoSwapAfterClaim    ?? false,
     autoSwapRetryAttempts: u.autoSwapRetryAttempts ?? 3,
@@ -596,6 +598,7 @@ export function reloadManagementConfig() {
     r.maxPositions = fresh.maxPositions ?? 4;
     const m = config.management;
     Object.assign(m, recoveryGuardConfig(fresh));
+    m.adaptiveClosePriorityFee = closePriorityConfig(fresh.adaptiveClosePriorityFee, m.adaptiveClosePriorityFee);
     const stopLossValidation = validateStopLossConfig(fresh);
     const stagnationValidation = validateStagnationConfig({
       stagnationExitEnabled: fresh.stagnationExitEnabled ?? false,

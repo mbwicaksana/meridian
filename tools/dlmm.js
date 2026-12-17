@@ -1,4 +1,5 @@
 import { canCloseAtomically, sendFreshCloseTransaction } from "../close-transaction.js";
+import { closeCondition, closeExitKind, closePriceFloor } from '../close-priority.js';
 import { walletWriter } from "../wallet-write.js";
 import { tokenEntryBlock } from '../token-entry-risk.js';
 import { getRiskFlags } from './okx.js';
@@ -54,6 +55,8 @@ import {
   buildPathSummary,
   recordClaim,
   recordClose,
+  setCloseFeeRetry,
+  clearCloseIntent,
   getTrackedPosition,
   getTrackedPositions,
   getDynamicTrailingDrop,
@@ -1037,7 +1040,7 @@ async function releaseUnlandedClose(marker, tracked, signal) {
   const height = await read(() => rpc.getBlockHeight('finalized'));
   if (!Number.isSafeInteger(height) || txs.some(tx => height <= tx.expiry + 32)) return false;
   const statuses = await read(() => rpc.getSignatureStatuses(txs.map(tx => tx.signature), {searchTransactionHistory:true}));
-  if (statuses?.value?.length !== txs.length) return false;
+  if (!Array.isArray(statuses?.value) || statuses.value.length !== txs.length) return false;
   for (const [i,tx] of txs.entries()) {
     const status = statuses.value[i];
     if (status === null) {
@@ -1049,7 +1052,38 @@ async function releaseUnlandedClose(marker, tracked, signal) {
   const exact = await verifyTrackedPosition(marker.position, tracked);
   if (!exact.verified || exact.closed !== false || walletWriter.closing(marker.position) || signal?.aborted ||
       trackedPositionIdentity(getTrackedPosition(marker.position)) !== trackedPositionIdentity(tracked)) return false;
-  return resolvePerformancePendingFailure(marker.position, marker.close_attempt_id)?.resolved === true;
+  const released = resolvePerformancePendingFailure(marker.position, marker.close_attempt_id)?.resolved === true;
+  if (released) {
+    const last = txs.at(-1);
+    if (last.microLamports && statuses.value.at(-1) === null) rememberCloseExpiry(tracked, last);
+    if (tracked.close_intent_active) clearCloseIntent(marker.position);
+  }
+  return released;
+}
+
+// A new wallet scan can arrive every three seconds even while this target is
+// locked for a close. Read it without mutating peak or exit confirmation state.
+function currentCloseCondition(kind, tracked) {
+  if (kind === 'MANUAL') return true;
+  const scan = selectPositionProtectionScan(_positionsCache, tracked.position);
+  const p = scan?.positions.find(p => p.position === tracked.position);
+  const age = Date.now() - Date.parse(p?.source_observed_at);
+  if (scan?.wallet !== tracked.owner_wallet || p?.pool !== tracked.pool || !(age >= 0 && age <= 15_000) ||
+      (p.protection_lifecycle_identity != null && p.protection_lifecycle_identity !== trackedPositionIdentity(tracked))) return null;
+  return closeCondition(kind, p, tracked, config.management);
+}
+
+function rememberCloseExpiry(tracked, tx) {
+  const policy = config.management.adaptiveClosePriorityFee;
+  if (!policy.enabled || !tx.kind || !Number.isSafeInteger(tx.microLamports)) return;
+  if (tx.conditionEnded || currentCloseCondition(tx.kind, tracked) === false) {
+    if (tracked.close_fee_retry) setCloseFeeRetry(tracked, null);
+    log('close_fee', `${tracked.position} reset: ${tx.kind} no longer active`);
+    return;
+  }
+  if (setCloseFeeRetry(tracked, tx)) {
+    log('close_fee', `${tracked.position} ${tx.kind} verified expiry: ${tx.microLamports} → next floor ${closePriceFloor(policy, tx.kind, tx)} micro-lamports/CU`);
+  }
 }
 
 export function evaluateCloseRetryReconciliation(scan, positionAddress) {
@@ -1097,6 +1131,7 @@ function closeSignatureFrom(value) {
 
 export async function reconcileAmbiguousCloseSubmission({
   positionAddress,
+  expectedTracked = null,
   signature = null,
   signatures = signature ? [signature] : [],
   expiredSignatures = [],
@@ -1137,7 +1172,7 @@ export async function reconcileAmbiguousCloseSubmission({
   }
   const statusObservedAt = Date.now();
 
-  const allConfirmedFailed = closeSignatures.length > 0
+  const allConfirmedFailed = signatureStatusError === null && closeSignatures.length > 0
     && signatureStatuses.length === closeSignatures.length
     && closeSignatures.every((closeSignature, index) => (
       signatureStatuses[index]?.err != null && signatureStatuses[index]?.confirmationStatus === "finalized"
@@ -1150,6 +1185,10 @@ export async function reconcileAmbiguousCloseSubmission({
   let scan;
   try {
     scan = await boundedRecoveryRead(scanPositions);
+    // A force read can join a poll already in progress before the status proof.
+    if (expectedTracked && allConfirmedFailed && Date.parse(scan?.source_observed_at ?? scan?.observed_at) < statusObservedAt) {
+      scan = await boundedRecoveryRead(scanPositions);
+    }
   } catch (error) {
     scan = { error: error.message };
   }
@@ -1173,9 +1212,17 @@ export async function reconcileAmbiguousCloseSubmission({
     && Number.isFinite(scanObservedAt)
     && scanObservedAt >= statusObservedAt
     && Date.now() - scanObservedAt <= 30_000;
-  if (definitiveStillOpen) {
+  let verifiedOpen = definitiveStillOpen;
+  if (verifiedOpen && expectedTracked) {
+    const observed = scan.positions.find(p => p.position === positionAddress);
+    const exact = await boundedRecoveryRead(() => verifyClosed(positionAddress)).catch(() => null);
+    verifiedOpen = exact?.outcome === 'still_open' && scan.wallet === expectedTracked.owner_wallet &&
+      observed?.pool === expectedTracked.pool && trackedPositionIdentity(getTrackedPosition(positionAddress)) === trackedPositionIdentity(expectedTracked);
+  }
+  if (verifiedOpen) {
     return {
       outcome: "definitive_failure_still_open",
+      verified_expiry: closeSignatures.every((sig,i) => authenticExpired.has(sig) && signatureStatuses[i] === null && transactions[i] === null),
       lifecycle: "submitted_confirmed_failure",
       retry: true,
       signature_statuses: signatureStatuses,
@@ -4534,7 +4581,7 @@ export async function claimFees({ position_address }) {
 
     const txHashes = [];
     for (const tx of txs) {
-      const txHash = await sendFreshCloseTransaction(getWriteRpcConnection(), tx, wallet);
+      const txHash = await sendFreshCloseTransaction(getWriteRpcConnection(), tx, wallet, undefined, { standaloneClaim:true });
       txHashes.push(txHash);
     }
     log("claim", `SUCCESS txs: ${txHashes.join(", ")}`);
@@ -4628,7 +4675,7 @@ export async function closePosition({ position_address, reason, close_class = nu
   }
   let result;
   try {
-    result = await _closePositionInner({ position_address, reason, trigger_snapshot, closeAttemptId });
+    result = await _closePositionInner({ position_address, reason, trigger_snapshot, closeAttemptId, stopLoss: closeContext.stopLoss === true });
   } catch (innerErr) {
     result = {
       success: false,
@@ -4660,14 +4707,21 @@ export async function closePosition({ position_address, reason, close_class = nu
   const closeSignatures = Array.isArray(result.close_txs)
     ? result.close_txs.filter(Boolean)
     : [closeSignatureFrom(result)].filter(Boolean);
-  const signature = closeSignatures[0] ?? null;
+  // An expired standalone fee leg aborted the withdrawal before submission.
+  // Its own signature still needs the same finalized absence proof.
+  const attempted = result.expired_claim && !closeSignatures.length ? [result.expired_claim] : closeSignatures;
+  const signature = attempted[0] ?? null;
   const reconciliation = await reconcileAmbiguousCloseSubmission({
     positionAddress: position_address,
-    signatures: closeSignatures,
-    expiredSignatures: Array.isArray(result.expired_close_txs) ? result.expired_close_txs : [],
+    expectedTracked: trackedForShadow,
+    signatures: attempted,
+    expiredSignatures: result.expired_claim ? [result.expired_claim] : result.expired_close_txs ?? [],
   });
   if (reconciliation.outcome === "definitive_failure_still_open") {
     const markerResolution = resolvePerformancePendingFailure(position_address, closeAttemptId);
+    if (markerResolution?.resolved && reconciliation.verified_expiry && result.expired_fee?.signature === signature) {
+      rememberCloseExpiry(trackedForShadow, result.expired_fee);
+    }
     return {
       ...result,
       success: false,
@@ -4709,11 +4763,13 @@ export async function closePosition({ position_address, reason, close_class = nu
   };
 }
 
-async function _closePositionInner({ position_address, reason, trigger_snapshot = null, closeAttemptId }) {
+async function _closePositionInner({ position_address, reason, trigger_snapshot = null, closeAttemptId, stopLoss = false }) {
 
   const tracked = getTrackedPosition(position_address);
   const cachedCloseSnapshot = _positionsCache?.positions?.find((position) => position.position === position_address) || null;
   const lifecycleIdentity = trackedPositionIdentity(tracked);
+  const kind = closeExitKind(trigger_snapshot, stopLoss);
+  const policy = config.management.adaptiveClosePriorityFee;
   const assertCloseLifecycle = () => {
     const current = getTrackedPosition(position_address);
     if (current?.closed || trackedPositionIdentity(current) !== lifecycleIdentity) throw new Error("Close lifecycle changed");
@@ -5089,9 +5145,21 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
       user: wallet.publicKey, position: positionPubKey, fromBinId: data.lowerBinId, toBinId: data.upperBinId,
       bps: new BN(10000), shouldClaimAndClose: true,
     });
+    // The poller continues refreshing the wallet scan while a close owns its
+    // lifecycle. A recovered signal stops further sends, not reconciliation.
+    const stillValid = () => currentCloseCondition(kind, tracked);
     const send = (tx,phase='withdraw') => sendFreshCloseTransaction(getWriteRpcConnection(), tx, wallet, undefined, {
-      minContextSlot, assertCurrent: assertCloseLifecycle,
-      beforeSend: (signature, expiry) => journalCloseSignature(position_address, closeAttemptId, signature, expiry, phase),
+      minContextSlot, assertCurrent: assertCloseLifecycle, policy, kind, retry: tracked.close_fee_retry,
+      shouldRebroadcast: stillValid,
+      beforeSend: (signature, expiry, microLamports) => {
+        if (tracked.close_fee_retry?.kind === kind && !submittedCloseSignatures.length && !submittedClaimSignatures.length) {
+          const valid = stillValid();
+          if (valid === false) setCloseFeeRetry(tracked, null);
+          if (valid !== true) throw Error('Fresh exit evidence no longer authorizes close retry');
+        }
+        journalCloseSignature(position_address, closeAttemptId, signature, expiry, phase, { kind, microLamports });
+      },
+      onEvent: event => log('close_tx', JSON.stringify({position:position_address, attempt:closeAttemptId, kind, phase, ...event})),
     });
     let inventory = await readPosition();
     const atomicPlan = inventory.hasLiquidity ? await remove(inventory.data) : null;
@@ -5368,6 +5436,9 @@ async function _closePositionInner({ position_address, reason, trigger_snapshot 
       signature: closeSubmittedSignature ?? closeSignatureFromError(error),
       claim_txs: submittedClaimSignatures,
       close_txs: submittedCloseSignatures,
+      expired_claim: error.ambiguousClaim && error.finalizedExpiry ? closeSignatureFromError(error) : null,
+      expired_fee: error.finalizedExpiry ? { signature: closeSignatureFromError(error), kind,
+        microLamports:error.microLamports, conditionEnded:error.conditionEnded === true } : null,
       expired_close_txs: error.finalizedExpiry === true
         ? submittedCloseSignatures.filter((signature) => signature === closeSignatureFromError(error))
         : [],

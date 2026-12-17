@@ -324,7 +324,7 @@ export function beginPerformancePending(position, closeAttemptId = crypto.random
 
 // Persist only transaction identities, never signed bytes. A restart can then
 // distinguish an expired, absent signature from an unresolved submission.
-export function journalCloseSignature(position, attemptId, signature, expiry, phase) {
+export function journalCloseSignature(position, attemptId, signature, expiry, phase, priority = null) {
   if (!/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(signature) || !Number.isSafeInteger(expiry) || expiry <= 0 ||
       !['claim','withdraw'].includes(phase)) throw new Error('Invalid close signature evidence');
   return mutateLedger(data => {
@@ -334,7 +334,7 @@ export function journalCloseSignature(position, attemptId, signature, expiry, ph
     }
     const transactions = pending.close_evidence.transactions ??= [];
     if (transactions.length >= 64 || transactions.some(tx => tx.signature === signature)) throw new Error('Close journal signature conflict');
-    transactions.push({ signature, expiry, phase });
+    transactions.push({ signature, expiry, phase, ...(priority ? { kind: priority.kind, microLamports: priority.microLamports } : {}) });
     return { value: true };
   }, loadAccountingLedger);
 }

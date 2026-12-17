@@ -118,12 +118,12 @@ test('SDK one-chunk withdrawal includes the claim and an exact close, with only 
   assert.equal(canCloseAtomically([...plan,...plan],pool,position,owner,data),false);
   const sent = [];
   let statuses = 0, reads = 0;
-  rpc.getLatestBlockhash = async opts => {
+  rpc.getLatestBlockhashAndContext = async opts => {
     assert.equal(opts.minContextSlot,100);reads++;
-    return {blockhash:key().toString(),lastValidBlockHeight:200};
+    return {context:{slot:103},value:{blockhash:key().toString(),lastValidBlockHeight:200}};
   };
   rpc.sendRawTransaction = async (raw,opts) => {
-    assert.equal(opts.skipPreflight,false);assert.equal(opts.minContextSlot,100);
+    assert.equal(opts.skipPreflight,false);assert.equal(opts.minContextSlot,103);
     sent.push(Buffer.from(raw));
     if(sent.length===1)throw Error('response lost');
     if(sent.length===2)throw Error('Transaction simulation failed: Blockhash not found');
@@ -133,7 +133,7 @@ test('SDK one-chunk withdrawal includes the claim and an exact close, with only 
   const sig = await sendFreshCloseTransaction(rpc,plan[0],wallet,undefined,{minContextSlot:100,sleep:async()=>{}});
   assert.equal(reads,1);assert.equal(sent.length,3);assert.equal(sig,bs58.encode(sent[0].subarray(1,65)));
   assert.ok(sent.every(buf=>buf.equals(sent[0])));
-  assert.equal(ComputeBudgetInstruction.decodeSetComputeUnitPrice(plan[0].instructions[0]).microLamports,100000n);
+  assert.equal(ComputeBudgetInstruction.decodeSetComputeUnitPrice(plan[0].instructions[0]).microLamports,200000n);
 });
 
 test('the SDK CU probe creates both ATAs before estimating rebalance, and the final transaction is simulated independently', async ctx => {
