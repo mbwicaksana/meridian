@@ -26,7 +26,9 @@ export function verifyTransfer(tx: any, wallet: string): { lamports: number; occ
 }
 export function adjustedDays(days: Day[], flows: Flow[]) {
   return days.map(day => {
-    const prev = days.find(p => p.date === day.previous_date && p.wallet === day.wallet && p.status === "captured");
+    // The cutover day can contain both a legacy morning and an evening balance.
+    const prev = days.find(p => p.wallet === day.wallet && p.status === "captured" &&
+      (day.previous_captured_at != null ? p.captured_at === day.previous_captured_at : p.date === day.previous_date));
     if (day.status !== "captured" || !prev || !Number.isSafeInteger(day.delta_lamports) || !(Date.parse(day.captured_at) > Date.parse(prev.captured_at))) return { ...day, adjusted_delta_lamports: null };
     const interval = flows.filter(f => f.wallet === day.wallet && Date.parse(f.occurred_at) > Date.parse(prev.captured_at) && Date.parse(f.occurred_at) <= Date.parse(day.captured_at));
     const deposits = interval.filter(f => f.lamports > 0).reduce((s, f) => s + f.lamports, 0);

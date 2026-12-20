@@ -7,6 +7,15 @@ const result = adjustedDays(days,[flow(5e9,'2026-11-02T00:00:00Z'),flow(-2e9,'20
 assert.equal(result[0].adjusted_delta_lamports,null);
 assert.equal(result[1].adjusted_delta_lamports,.2e9);
 assert.equal(days[1].delta_lamports,3.2e9);
+const morning = day('2026-12-18',10e9,null,null);
+const evening = { ...day('2026-12-18',11e9,'2026-12-18',1e9), report_date:'2026-12-18',
+  captured_at:'2026-12-18T15:00:00Z', previous_captured_at:morning.captured_at };
+const tomorrow = { ...day('2026-12-19',13e9,'2026-12-18',2e9), report_date:'2026-12-19',
+  captured_at:'2026-12-19T15:00:00Z', previous_captured_at:evening.captured_at };
+const transition = adjustedDays([morning,evening,tomorrow],[flow(1e9,evening.captured_at),flow(1e9,'2026-12-19T01:00:00Z')]);
+assert.equal(transition[1].adjusted_delta_lamports,0);
+assert.equal(transition[2].adjusted_delta_lamports,1e9);
+assert.equal(transition[2].adjusted_delta_pct,1/11*100);
 const tx = {blockTime:100,meta:{err:null,innerInstructions:[]},transaction:{message:{instructions:[{program:'system',programId:'11111111111111111111111111111111',parsed:{type:'transfer',info:{source:'outside',destination:'wallet',lamports:500}}}]}}};
 assert.equal(verifyTransfer(tx,'wallet').lamports,500);
 assert.equal(verifyTransfer(tx,'outside').lamports,-500);

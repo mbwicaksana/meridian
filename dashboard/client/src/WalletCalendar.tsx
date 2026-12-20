@@ -6,7 +6,7 @@ import { DownloadPnlCard, cardNumber, cardTime } from "./PnlCard";
 import { CalendarSwitch, MonthNavigation, type CalendarView } from "./CalendarControls";
 
 const localDate = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
-const reportDate = (value: unknown) => {
+const legacyReportDate = (value: unknown) => {
   const timestamp = Date.parse(`${String(value)}T00:00:00Z`);
   return Number.isFinite(timestamp) ? new Date(timestamp - 86400000).toISOString().slice(0, 10) : "";
 };
@@ -27,8 +27,7 @@ function compactSol(lamports: number) {
 
 export function WalletCalendar() {
   const today = localDate();
-  const latestReport = reportDate(today);
-  const [month, setMonth] = useState(latestReport.slice(0, 7));
+  const [month, setMonth] = useState(today.slice(0, 7));
   const [view, setView] = useState<CalendarView>("calendar");
   const [selected, setSelected] = useState<string | null>(null);
   const [signature, setSignature] = useState("");
@@ -45,7 +44,7 @@ export function WalletCalendar() {
     finally { setSaving(false); }
   }
   const query = useQuery({ queryKey: ["/api/wallet-calendar"], queryFn: () => api<RecordValue>("/api/wallet-calendar"), refetchInterval: 30000 });
-  const rows: RecordValue[] = asRows(query.data?.days).map(row => ({ ...row, snapshot_date: row.date, date: reportDate(row.date),
+  const rows: RecordValue[] = asRows(query.data?.days).map(row => ({ ...row, snapshot_date: row.date, date: row.report_date ?? legacyReportDate(row.date),
     delta_lamports: cardNumber(row.adjusted_delta_lamports) == null ? row.delta_lamports : row.adjusted_delta_lamports,
     delta_pct: cardNumber(row.adjusted_delta_lamports) == null ? row.delta_pct : row.adjusted_delta_pct ?? null,
   }));
@@ -58,8 +57,8 @@ export function WalletCalendar() {
     const date = `${month}-${String(i + 1).padStart(2, "0")}`;
     const row = rows.find(d => d.date === date);
     const delta = row?.status === "captured" ? cardNumber(row.delta_lamports) : null;
-    const status = row?.status === "captured" ? "Baseline" : date < "2026-11-03" || date >= today ? "—"
-      : date < latestReport ? "No snapshot" : row?.status === "open_positions" ? "Waiting" : "Pending";
+    const status = row?.status === "captured" ? "Baseline" : date < "2026-11-03" || date > today ? "—"
+      : date < today ? "No snapshot" : row?.status === "open_positions" ? "Waiting" : "Pending";
     const label = delta === null ? status : signedSol(delta);
     const compact = delta !== null ? compactSol(delta) : status === "Baseline" ? "Base" : status === "No snapshot" ? "N/A" : status === "—" ? "—" : "…";
     return { date, day: i + 1, delta, label, compact, row };
@@ -100,7 +99,7 @@ export function WalletCalendar() {
       <div><dt>Captured</dt><dd>{time(chosen?.captured_at)}</dd></div>
       {dailyChange === null && <div><dt>Status</dt><dd>{chosen?.status === "open_positions" ? "Waiting for positions to close" : days.find(d => d.date === selected)?.label}</dd></div>}
       {chosen?.status === "captured" && !!chosen.previous_date && <>
-        <div><dt>Previous snapshot</dt><dd>{text(chosen.previous_date)}</dd></div>
+        <div><dt>Previous snapshot</dt><dd>{chosen.previous_captured_at ? time(chosen.previous_captured_at) : text(chosen.previous_date)}</dd></div>
         <div><dt>Recorded deposits</dt><dd>{sol(chosen.deposits_lamports)}</dd></div>
         <div><dt>Recorded withdrawals</dt><dd>{sol(chosen.withdrawals_lamports)}</dd></div>
       </>}
@@ -132,8 +131,8 @@ export function WalletCalendar() {
         <div><dt>Remaining profit</dt><dd className={tone(remainingProfit)}>{sol(remainingProfit)}</dd></div>
       </dl>
     </section>
-    <Panel title="Daily change" kicker="SOL · WIB (UTC+7)" action={<CalendarSwitch view={view} onChange={setView} />}>
-      <MonthNavigation label={monthLabel} move={move} canAdvance={month < latestReport.slice(0, 7)} />
+    <Panel title="Daily change" kicker="SOL · 22:00 WIB (UTC+7)" action={<CalendarSwitch view={view} onChange={setView} />}>
+      <MonthNavigation label={monthLabel} move={move} canAdvance={month < today.slice(0, 7)} />
       {view === "calendar" ? <>
         <div className="calendar-grid" role="grid" aria-label={`Daily SOL changes for ${monthLabel}`}>
           {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(d => <div className="calendar-weekday" role="columnheader" key={d}>{d}</div>)}
@@ -161,7 +160,7 @@ export function WalletCalendar() {
           {selected === date && detail}
         </div>)}
       </div>}
-      <details><summary>How it works</summary><p>Daily changes exclude recorded external deposits and withdrawals. Unrecorded transfers still affect the result. Network fees remain included. This is wallet balance change, not settled trading profit. Snapshots start at 00:30 WIB and retry every 10 minutes until positions are empty. Missing days are not backfilled; corrections apply between actual snapshot timestamps.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
+      <details><summary>How it works</summary><p>Daily changes exclude recorded external deposits and withdrawals. Unrecorded transfers still affect the result. Network fees remain included. This is wallet balance change, not settled trading profit. Snapshots start at 22:00 WIB on the report date. If positions are open or the balance cannot be verified, Meridian retries every 10 minutes until midnight. Missing days are not backfilled; corrections apply between actual snapshot timestamps.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
     </Panel></>}
   </div>;
 }
