@@ -42,7 +42,10 @@ import {
   transitionExposureAttempt,
   updateExposureReservationPolicy,
 } from "../base-mint-exposures.js";
-import { log } from "../logger.js";
+import { log, logSnapshot } from "../logger.js";
+import { checkGuards, SOL_MINT } from '../guard-evidence.js';
+import { guardsActive } from '../entry-guards.js';
+import { bidDepth, startEntryShadow } from './entry-shadow.js';
 import {
   trackPosition,
   isVolumeShadowPending,
@@ -1904,7 +1907,12 @@ async function assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, m
   const upper = new BN(Math.max(minBinId, maxBinId));
   const indexes = getBinArrayIndexesCoverage(lower, upper);
   const keys = getBinArrayKeysCoverage(lower, upper, poolPubkey, programId);
-  const accounts = await getConnection().getMultipleAccountsInfo(keys, "confirmed");
+  let bank;
+  const depth = config.screening.sellPressureDepthRatio;
+  if (depth?.mode==='shadow') {
+    bank = await getConnection().getMultipleAccountsInfoAndContext([poolPubkey,...keys], 'confirmed').catch(()=>null);
+  }
+  const accounts = bank?.value?.length === keys.length+1 ? bank.value.slice(1) : await getConnection().getMultipleAccountsInfo(keys, "confirmed");
   const missing = accounts
     .map((account, index) => account ? null : {
       index: indexes[index]?.toString?.() ?? String(index),
@@ -1934,6 +1942,13 @@ async function assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, m
         );
       }
     }
+  }
+  if (bank && depth?.mode==='shadow') {
+    try {
+      const sdk = await import('@meteora-ag/dlmm');
+      return { ...bidDepth({sdk,program:pool.program,pubkey:poolPubkey,mint:pool.lbPair.tokenXMint.toString(),
+        keys,accounts,pair:bank.value[0],slot:bank.context.slot,levels:depth.depthLevelsPct}), observed_at:Date.now() };
+    } catch { return null; }
   }
 }
 
@@ -2597,7 +2612,7 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
     freshMeteoraMint = typeof detail?.token_x?.address === "string" ? detail.token_x.address.trim() : null;
     freshMeteoraEvidence = normalizeMeteoraTokenAgeEvidence(detail, { expectedBaseMint: baseMint, requestedAt, receivedAt });
     if (guards) poolEntry = { pool: detail?.pool_address ?? detail?.address ?? detail?.pool, mint: freshMeteoraMint,
-      observedAt:receivedAt, ...poolEntryMetrics(detail) };
+      observedAt:receivedAt, organic_score:detail?.token_x?.organic_score, ...poolEntryMetrics(detail) };
   }
   const gmgn = await fetchFreshGmgnTokenAgeEvidence(baseMint, {
     consumer: "deploy_age", deadlineAt: Date.now() + 5_000, minRequestedAt: Date.now(),
@@ -2637,6 +2652,17 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
   }
   const block = poolEntryBlock({ ...poolEntry, token_age_hours: resolved.evidence.token_age_hours }, config.screening);
   if (block) return { status: 'blocked', ...block };
+  if (guardsActive(config.screening)) {
+    const poolTime=Date.parse(poolEntry.observedAt), gmgnTime=Date.parse(gmgn?.receivedAt);
+    const checkedAt = gmgn ? Math.min(poolTime,gmgnTime) : poolTime;
+    if (!Number.isFinite(checkedAt) || poolTime>Date.now() || gmgnTime>Date.now() || Date.now()-checkedAt>60_000) {
+      return {status:'blocked',block_code:'entry_guard_stale',reason:'Fresh pool and token observations required'};
+    }
+    const decision = await checkGuards({...poolEntry,token_age_hours:resolved.evidence.token_age_hours,
+      gmgn_token_info_bundler_pct:gmgn?.responseMint===baseMint ? gmgn.bundlerPct : null},config.screening,{stage:'deploy',log});
+    if (decision.block) return {status:'blocked',...decision.block};
+    resolved = {...resolved, guardEvidence:decision.observed, guardCheckedAt:checkedAt};
+  }
   if (!config.screening.volumeRatioLiveEnabled) return resolved;
   const unavailable = {status:'blocked', block_code:'volume_ratio_unavailable', reason:'Fresh volume evidence unavailable; defer'};
   if (config.screening.source !== 'gmgn' || gmgn?.responseMint !== baseMint || poolEntry.timeframe !== '30m') return unavailable;
@@ -2801,6 +2827,9 @@ async function deployPositionUnlocked({
   poolCache.delete(pool_address.toString()); // invalidate stale cache before deploy
   const pool = await getPool(pool_address);
   const baseMint = pool.lbPair.tokenXMint.toString();
+  if (guardsActive(config.screening) && pool.lbPair.tokenYMint.toString() !== SOL_MINT) {
+    return {success:false,blocked:true,block_code:'pool_quote_mismatch',error:'Expected wrapped SOL as the pool quote.'};
+  }
   const entryProvenance = normalizeEntryProvenance(context.entryProvenance);
   if (entryProvenance && (
     entryProvenance.opportunity_candidate_pool !== pool_address
@@ -3130,7 +3159,7 @@ async function deployPositionUnlocked({
     );
   }
 
-  await assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, maxBinId);
+  let shadowBook = await assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, maxBinId);
 
   // Read base fee directly from pool — baseFactor * binStep / 1e6 gives fee in %
   // Matches SDK getBaseFee: baseFactor * binStep * 10 / FEE_PRECISION(1e9) * 100 = baseFactor * binStep / 1e6
@@ -3154,6 +3183,12 @@ async function deployPositionUnlocked({
   const attemptId = crypto.createHash("sha256")
     .update(`${walletAddress}:${baseMint}:${pool_address}:${positionAddress}`)
     .digest("hex");
+  const observeEntry = (book, replacement) => {
+    void startEntryShadow({pool:pool_address,mint:baseMint,position:positionAddress,attemptId,settings:config.screening,
+      book,observed:entrySnapshot?.base_mint===baseMint ? entrySnapshot.observed : null,
+      emit:event=>logSnapshot({...event,replacement})}).catch(()=>log('entry_shadow','Observation unavailable'));
+  };
+  observeEntry(shadowBook,0);
   const assertSubmitBalance = async ({
     blockCode = "insufficient_free_sol_before_submit",
     requiredAmount = finalAmountY,
@@ -3217,6 +3252,7 @@ async function deployPositionUnlocked({
   const finalizedSignatures = [];
   const signedFilter = () => {
     const filterSnapshot = entrySnapshot?.pool === pool_address && entrySnapshot.base_mint === baseMint ? entrySnapshot : null;
+    if (filterSnapshot && liveCheck.guardEvidence) Object.assign(filterSnapshot.observed,liveCheck.guardEvidence);
     if (filterSnapshot && liveCheck.entryRisk) {
       const { ratio, risk, checkedAt } = liveCheck.entryRisk;
       Object.assign(filterSnapshot.observed, {
@@ -3387,7 +3423,7 @@ async function deployPositionUnlocked({
               (shouldEnforceCoverageCap && coverage.downsideCoveragePct > configuredMaxDownsideCoveragePct)) {
             throw new Error("Deploy retry range coverage invalid");
           }
-          await assertRangeDoesNotRequireBinArrayInitialization(pool, range.minBinId, range.maxBinId);
+          shadowBook = await assertRangeDoesNotRequireBinArrayInitialization(pool, range.minBinId, range.maxBinId);
           activeBin = currentBin;
           activePrice = nextActivePrice;
           ({ minBinId, maxBinId } = range);
@@ -3397,7 +3433,10 @@ async function deployPositionUnlocked({
           log("deploy_submit", JSON.stringify({ event: "DEPLOY_RETRY_RANGE_REANCHORED",
             attempt_id: attemptId, replacement, previous_bin: previousBin,
             active_bin: activeBin.binId, min_bin_id: minBinId, max_bin_id: maxBinId }));
+        } else if (config.screening.sellPressureDepthRatio?.mode==='shadow') {
+          shadowBook = await assertRangeDoesNotRequireBinArrayInitialization(pool,minBinId,maxBinId);
         }
+        observeEntry(shadowBook,replacement);
       }
       await refreshPolicyBeforeSigning({ amountBearing });
       await assertSubmitBalance({ requiredAmount: amountBearing ? finalAmountY : 0 });
@@ -3421,6 +3460,10 @@ async function deployPositionUnlocked({
           !(liveCheck.entryRisk.checkedAt <= Date.now() && Date.now() - liveCheck.entryRisk.checkedAt <= 60_000)) {
         throw Object.assign(new Error('Risk evidence expired before signing; defer'), { block_code: 'entry_risk_stale' });
       }
+      if ((!isWideRange || !liquiditySubmissionStarted) && guardsActive(config.screening) &&
+          !(liveCheck.guardEvidence && liveCheck.guardCheckedAt <= Date.now() && Date.now()-liveCheck.guardCheckedAt<=60_000)) {
+        throw Object.assign(new Error('Pool guard observations expired before signing; defer'), {block_code:'entry_guard_stale'});
+      }
       if (config.screening.volumeRatioLiveEnabled && (!isWideRange || !liquiditySubmissionStarted) &&
           !(liveCheck.liveVolume && liveCheck.volumeCheckedAt <= Date.now() && Date.now() - liveCheck.volumeCheckedAt <= 60_000)) {
         throw Object.assign(new Error('Volume evidence expired before signing; defer'), {block_code:'volume_ratio_unavailable'});
@@ -3441,6 +3484,10 @@ async function deployPositionUnlocked({
         recentBlockhash: block.blockhash, lastValidBlockHeight: block.lastValidBlockHeight,
         positionAddress,
       });
+      if (amountBearing && !liquiditySubmissionStarted) {
+        logSnapshot({type:'entry_guard_authorization',pool:pool_address,position:positionAddress,attempt_id:attemptId,
+          mint:baseMint,signature, ...liveCheck.guardEvidence});
+      }
       phaseTransactions.push({ signature, lastValidBlockHeight: block.lastValidBlockHeight });
       submissionStarted = true;
       if (amountBearing) liquiditySubmissionStarted = true;

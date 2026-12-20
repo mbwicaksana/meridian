@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from "crypto";
 import { ceilOrganicScore } from "../organic-score.js";
 import { feePriority, feeWithinBounds, poolEntryBlock, poolEntryMetrics, poolGuardsEnabled } from "../pool-entry-policy.js";
+import { checkGuards } from '../guard-evidence.js';
 import { fileURLToPath } from "node:url";
 import { setDefaultResultOrder } from "dns";
 import { config } from "../config.js";
@@ -580,6 +581,8 @@ export async function fetchFreshGmgnTokenAgeEvidence(expectedBaseMint, options =
     responseMint,
     cooldownEpoch,
     priceVsAthPct: priceVsAthPct ?? null,
+    bundlerPct: responseMint === expectedBaseMint && (!info.chain || info.chain==='sol') && requiredNum(info.stat?.top_bundler_trader_percentage)!=null
+      ? ratioPct(info.stat.top_bundler_trader_percentage) : null,
     volume5m: requiredNum(info?.price?.volume_5m),
     marketCap: price > 0 && supply > 0 ? price * supply : null,
     identityMismatch: responseMint != null && responseMint !== expectedBaseMint,
@@ -1004,7 +1007,7 @@ function rankTokenAgeHours(token) {
   return created > 0 ? Math.floor((Date.now() / 1000 - created) / 3600) : null;
 }
 
-async function pickBestPool(pools, token, context = {}) {
+async function pickBestPool(pools, token, context = {}, infoCheck) {
   const details = await Promise.all(
     pools.map((pool) =>
       fetchPoolDetailDirect(pool.address || pool.pool_address, context).catch(error => {
@@ -1017,17 +1020,22 @@ async function pickBestPool(pools, token, context = {}) {
   const s = config.screening;
   const policyActive = poolGuardsEnabled(s) || s.feeActiveTvlPriorityEnabled;
   const age = rankTokenAgeHours(token);
-  const scored = pools.map((pool, i) => {
+  const scored = await Promise.all(pools.map(async (pool, i) => {
     const d = details[i];
     const metrics = poolEntryMetrics(d, age, pool.pool_config?.base_fee_pct);
     const activeTvl = num(d?.active_tvl ?? pool.active_tvl ?? pool.tvl ?? pool.liquidity);
     const feeActiveTvlRatio = metrics.fee_active_tvl_ratio ?? 0;
     if (!policyActive) return { pool, detail: d, feeActiveTvlRatio, activeTvl };
-    const block = poolEntryBlock(metrics, s);
+    let block = poolEntryBlock(metrics, s);
     const bin = requiredNum(pool.pool_config?.bin_step ?? d?.dlmm_params?.bin_step);
     const tvl = requiredNum(d?.tvl ?? pool.tvl ?? pool.liquidity);
     const volatility = requiredNum(d?.volatility);
     const organic = ceilOrganicScore(d?.token_x?.organic_score);
+    if (!block && d?.token_x?.address === token.address) {
+      const decision = await checkGuards({...metrics,pool:pool.address || pool.pool_address,mint:token.address,
+        organic_score:organic,gmgn_token_info_bundler_pct:infoCheck?.bundlerPct},s,{stage:'pool_selection',signal:context.signal,log});
+      block = decision?.block;
+    }
     const eligible = !block && feeWithinBounds(metrics.fee_active_tvl_ratio, s)
       && bin > 0 && bin >= (s.minBinStep ?? 0) && bin <= (s.maxBinStep ?? Infinity)
       && tvl >= Math.max(config.gmgn.minTvl ?? 0, s.minTvl ?? 0) && (s.maxTvl == null || tvl <= s.maxTvl)
@@ -1036,7 +1044,7 @@ async function pickBestPool(pools, token, context = {}) {
       && (!(s.minPoolVolume > 0) || metrics.volume_window >= s.minPoolVolume);
     if (block) log("gmgn", `[${block.block_code}] ${pool.address || pool.pool_address}: ${block.reason}`);
     return { pool, detail: d, feeActiveTvlRatio, activeTvl, eligible, blocked: !!block };
-  });
+  }));
   // Don't discard a viable pool for this mint in favour of an ineligible priority pool.
   scored.sort((a, b) => (policyActive && Number(a.blocked) - Number(b.blocked))
     || (policyActive && Number(b.eligible) - Number(a.eligible))
@@ -1198,7 +1206,7 @@ async function checkBounceSetup(mint, context = {}, entry) {
     reason=indicatorFailureReason(error);
     const end=closed15mEnd(), length=config.indicators.rsiLength??2;
     try {
-      entry.selectedPool=await pickBestPool(entry.topPools,entry.token,context);
+      entry.selectedPool=await pickBestPool(entry.topPools,entry.token,context,entry.infoCheck);
       const pool=entry.selectedPool.pool;
       const addr=pool?.address||pool?.pool_address;
       if(!addr) throw Error('missing pool');
@@ -1510,7 +1518,7 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
     publish();
     const mint = token.address;
     try {
-      const { pool, detail: poolDetail } = selectedPool ?? await pickBestPool(topPools, token, context);
+      const { pool, detail: poolDetail } = selectedPool ?? await pickBestPool(topPools, token, context, infoCheck);
       if (!pool) {
         addFiltered(filtered, 5, token.symbol || mint, "pool selection failed", mint);
         continue;

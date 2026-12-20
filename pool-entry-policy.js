@@ -2,7 +2,8 @@
 // Meteora pool observations, not GMGN's token-wide rank volume.
 export function poolGuardsEnabled(s) {
   return s?.matureTokenRiskGuardEnabled === true || s?.highBaseFeeGuardEnabled === true ||
-    s?.entryPolicyInvalid === true || s?.volumeRatioLiveEnabled === true;
+    s?.entryPolicyInvalid === true || s?.volumeRatioLiveEnabled === true ||
+    [s?.entryRiskGuard, s?.weakFeeOrganicGuard, s?.repeatLowYieldGuard].some(rule => ['live','shadow'].includes(rule?.mode));
 }
 
 export const ENTRY_DEFAULTS = Object.freeze({

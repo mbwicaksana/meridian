@@ -1,7 +1,9 @@
 import { ENTRY_DEFAULTS, volumeActiveTvlPct } from "./pool-entry-policy.js";
 import { initialVolumeShadow, volumePolicy, VOLUME_SHADOW_KEYS } from "./volume-shadow.js";
+import { guardSettings, GUARD_KEYS, GUARD_OBSERVED_KEYS } from './entry-guards.js';
 
 const SCREENING_THRESHOLD_KEYS = Object.freeze([
+  ...GUARD_KEYS,
   "matureTokenRiskGuardEnabled", "highBaseFeeGuardEnabled", "feeActiveTvlPriorityEnabled",
   "volumeRatioShadowEnabled", "volumeRatioPolicy", "firstExposureSizing", ...Object.keys(ENTRY_DEFAULTS),
   "source", "excludeHighSupplyConcentration", "minFeeActiveTvlRatio", "maxFeeActiveTvlRatio",
@@ -24,6 +26,8 @@ const GMGN_THRESHOLD_KEYS = Object.freeze([
 ]);
 
 const OBSERVED_KEYS = Object.freeze([
+  ...GUARD_OBSERVED_KEYS,
+  'unique_traders_5m','unique_trader_participation_5m_pct','trader_participation_observed_at',
   ...VOLUME_SHADOW_KEYS,
   'live_volume_checked_at', 'live_token_volume_mcap_pct_5m', 'live_token_volume_mcap_pct_30m', 'live_pool_token_volume_share_pct_30m',
   "pool_volume_active_tvl_pct", "pool_volume_timeframe",
@@ -84,6 +88,10 @@ function pickThresholds(source, keys) {
   const picked = {};
   for (const key of keys) {
     const value = source?.[key];
+    if (GUARD_KEYS.includes(key)) {
+      if (value != null && value.mode !== 'off') picked[key] = guardSettings({[key]:value})[key];
+      continue;
+    }
     if (value == null || ["string", "number", "boolean"].includes(typeof value)) {
       picked[key] = value ?? null;
       continue;
@@ -133,6 +141,14 @@ export function buildFilterSnapshot({
   const audit = ti.audit || {};
   const captured = new Date(capturedAt);
   if (!pool.pool || !Number.isFinite(captured.getTime())) return null;
+  const participation = {};
+  if (screeningConfig.uniqueTraderParticipation5m?.mode === 'shadow') {
+    const valid = ti.mint === pool.base?.mint && Date.parse(ti.updated_at) <= captured.getTime() &&
+      captured.getTime()-Date.parse(ti.updated_at)<=60_000 && Number.isSafeInteger(ti.traders_5m) && ti.traders_5m>=0;
+    participation.unique_traders_5m = valid ? ti.traders_5m : null;
+    participation.unique_trader_participation_5m_pct = valid && pool.holders>0 ? ti.traders_5m/pool.holders*100 : null;
+    participation.trader_participation_observed_at = valid ? boundedString(ti.updated_at,48) : null;
+  }
   let volume = {};
   if ((screeningConfig.volumeRatioShadowEnabled || screeningConfig.volumeRatioLiveEnabled) && pool.gmgn === true) {
     volume = initialVolumeShadow(pool, captured.getTime(), screeningConfig.volumeRatioPolicy);
@@ -151,6 +167,8 @@ export function buildFilterSnapshot({
     base_mint: boundedString(pool.base?.mint ?? pool.base_mint),
     candidate_name: boundedString(pool.name),
     observed: {
+      ...participation,
+      ...Object.fromEntries(GUARD_OBSERVED_KEYS.filter(k=>Object.hasOwn(pool.guard_observation ?? {},k)).map(k=>[k,pool.guard_observation[k]])),
       ...volume,
       tvl: finite(pool.tvl),
       active_tvl: finite(pool.active_tvl),
@@ -234,6 +252,8 @@ export function cloneFilterSnapshot(snapshot) {
     return null;
   }
   const {volumeRatioPolicy: policy, firstExposureSizing: first} = cloned.thresholds.screening;
+  try { guardSettings(cloned.thresholds.screening); } catch { return null; }
+  if (GUARD_OBSERVED_KEYS.some(k => cloned.observed[k]!=null && !['string','boolean','number'].includes(typeof cloned.observed[k]))) return null;
   if (policy != null) {
     try { volumePolicy(policy); } catch { return null; }
   }

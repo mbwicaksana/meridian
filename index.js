@@ -42,6 +42,8 @@ import { recordPositionSnapshot, recallForPool, addPoolNote, getActiveBaseMintCo
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
 import { getTokenNarrative, getTokenInfo } from "./tools/token.js";
 import { stageFilterSnapshot } from "./signal-tracker.js";
+import { createYieldObserver } from './tools/entry-shadow.js';
+import { GUARD_KEYS } from './entry-guards.js';
 import { buildFilterSnapshot } from "./filter-snapshot.js";
 import { VERSION } from "./version.js";
 import { insertDeploySizingReportDetails, enforceDeployReportOutcome } from "./deploy-report.js";
@@ -229,6 +231,7 @@ if (isMain) {
   const s = config.screening;
   log("startup", `Pool entry: R=${s.matureTokenRiskGuardEnabled} B=${s.highBaseFeeGuardEnabled} feePriority[${s.feeActiveTvlPriorityMinPct},${s.feeActiveTvlPriorityMaxPct})=${s.feeActiveTvlPriorityEnabled} fee/active-TVL=${s.minFeeActiveTvlRatio}..${s.maxFeeActiveTvlRatio}% age=${s.matureTokenRiskMinAgeHours}h boundary=${s.poolVolumeActiveTvlBoundaryPct}% baseFee=${s.highBaseFeeMinPct}%`);
   log("startup", `Volume ratios: ${JSON.stringify(s.volumeRatioPolicy)} firstExposure=${JSON.stringify(s.firstExposureSizing)} invalid=${s.entryPolicyInvalid}`);
+  log('startup', `Entry guards: ${JSON.stringify(Object.fromEntries(GUARD_KEYS.map(k=>[k,s[k]])))}`);
   log("startup", `Model: ${process.env.LLM_MODEL || "MiMo-V2.5"}`);
   log("startup", `Positive-exit authority=2.1.15 confirm_ticks=${config.pnl?.confirmTicks ?? 2} sanity_limit=${config.management?.pnlSanityMaxDiffPct ?? 5}pp meteora_cache_ttl=${config.pnl?.depositCacheTtlSec ?? 60}s dynamic_ttl=${config.pnl?.dynamicCacheTtlEnabled ? "on" : "off"}/${config.pnl?.dynamicCacheTtlMinSec ?? 15}s refresh_cooldown=${POSITIVE_EXIT_REFRESH_COOLDOWN_MS / 1000}s grace_ticks=${config.pnl?.positiveExitGraceTicks ?? 3} deposits_missing_fallback=${config.pnl?.depositsMissingFallbackEnabled ? "on" : "off"} bin_spike_filter=${config.pnl?.binSpikeFilterEnabled ? "on" : "off"}/${config.pnl?.binSpikeJumpThresholdPct ?? 5}%`);
   ensureAgentId();
@@ -281,6 +284,7 @@ import {flipError,recordFlipTick,reconcileFlips} from './tools/flip-live.js';
 import {TRADE_HISTORY_PATH as flipHistoryRoot} from './trade-history.js';
 import {getPrimaryRpcConnection as flipRpc} from './tools/rpc.js';
 const flipEvidence=new Map();
+const observeEarlyYield = createYieldObserver(logSnapshot);
 const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletSnapshots({
   file: new URL("./wallet-snapshots.json", import.meta.url),
   observe: async () => {
@@ -2174,6 +2178,10 @@ Summarize the current portfolio health, total fees earned, and performance of al
         const priorityExit = inClaimCooldown ? null : prioritizeConfirmedStop(p, evaluated.priorityExit);
         const pnlSnapshot = buildPnlTickSnapshot(p, getTrackedPosition(p.position), pollTickId, {}, positiveExit);
         logSnapshot(pnlSnapshot);
+        if (config.screening?.earlyYieldDetection?.mode==='shadow') {
+          try { observeEarlyYield(p,getTrackedPosition(p.position),config.screening.earlyYieldDetection); }
+          catch { log('entry_shadow','Early yield observation unavailable'); }
+        }
         try{recordFlipTick(getTrackedPosition(p.position),pnlSnapshot,config.gradualBidAskFlip);}catch(e){auditError(e);}
         if (_closeReconciliationPending.has(p.position)) continue;
         if (inClaimCooldown) continue;

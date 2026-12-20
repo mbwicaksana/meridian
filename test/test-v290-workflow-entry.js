@@ -12,6 +12,8 @@ import { formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred } from ".
 import { normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence } from "../deploy-sizing.js";
 import { evaluateStopLossClosePreflight } from "../tools/executor.js";
 import * as entryPolicy from "../pool-entry-policy.js";
+import * as guardEvidence from '../guard-evidence.js';
+import { guardsActive, guardSettings } from '../entry-guards.js';
 import * as entryRisk from '../token-entry-risk.js';
 import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
@@ -52,7 +54,7 @@ function ageFixture(fetchImpl, source = "gmgn", detail = null, gmgnFetch = () =>
   let options;
   const config = { screening: { source, timeframe: "5m" } };
   const resolve = vm.runInNewContext(dlmmSource.slice(start, end).replace("export ", "") + "\nresolveFreshTokenAgeEvidence", {
-    config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy, ...volumes,
+    config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy, ...volumes, guardsActive, ...guardEvidence, log() {},
     AbortSignal, ...entryRisk, getRiskFlags: async(_mint,_chain,options)=>{assert.ok(options.fresh);return config.mockRisk;},
     normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence, gmgnFetch,
     fetchFreshGmgnTokenAgeEvidence: async (baseMint, value) => { options = value; return fetchImpl(baseMint, value); },
@@ -81,6 +83,17 @@ test('fresh pre-sign enforces risk even with all volume and pool guards disabled
   assert.equal((await f.run()).entryRisk.ratio,85);
   ratio=85.0001;assert.equal((await f.run()).block_code,'ath_exceeded');
   ratio=null;assert.equal((await f.run()).block_code,'ath_unavailable');
+});
+
+test('pre-sign fresh fee and organic score can invalidate an otherwise passing entry',async()=>{
+  const detail={pool_address:'pool',token_x:{address:mint,organic_score:68,created_at:Date.now()-100*3600000},fee_pct:2,active_tvl:3000,volume:1000,fee_active_tvl_ratio:.49};
+  const f=ageFixture(async()=>({responseMint:mint,bundlerPct:25,receivedAt:new Date().toISOString(),
+    evidence:normalizeMeteoraTokenAgeEvidence(detail,{expectedBaseMint:mint,requestedAt:new Date().toISOString(),receivedAt:new Date().toISOString()})}),'gmgn',detail);
+  Object.assign(f.config.screening,guardSettings({weakFeeOrganicGuard:{mode:'live'}}));
+  const run=()=>f.resolve({poolAddress:'pool',baseMint:mint});
+  assert.equal((await run()).block_code,'weakFeeOrganicGuard');
+  detail.fee_active_tvl_ratio=.5;
+  assert.equal((await run()).guardEvidence.guard_weak_organic_hit,false);
 });
 
 test('live pre-sign uses fresh GMGN info and exact 30m volume, defers missing or stale data', async () => {
@@ -382,6 +395,7 @@ async function realWorkflow(t, count, delay = 2500) {
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
     "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
+    '../guard-evidence.js': guardEvidence,
     '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,

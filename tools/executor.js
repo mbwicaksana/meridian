@@ -488,7 +488,7 @@ async function validateDeployPoolThresholds(args, deployContext) {
       return { pass: false, reason: block.reason, preflight: block };
     }
     deployContext.poolEntryPreflight = Object.freeze({ pool: freshPoolAddress, mint: detail.token_x?.address,
-      observedAt:receipt.receivedAt, ...inputs });
+      observedAt:receipt.receivedAt, organic_score:organic, ...inputs });
   }
   const minTvl = numberOrNull(config.screening.minTvl);
   const maxTvl = numberOrNull(config.screening.maxTvl);

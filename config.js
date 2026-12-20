@@ -2,6 +2,7 @@ import fs from "fs";
 import { recoveryGuardConfig } from "./recovery-guard.js";
 import { closePriorityConfig } from './close-priority.js';
 import { ENTRY_DEFAULTS } from './pool-entry-policy.js';
+import { guardSettings } from './entry-guards.js';
 import { volumePolicy } from './volume-shadow.js';
 import { normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
 import path from "path";
@@ -239,7 +240,7 @@ export function entryPolicyConfig(raw) {
       Object.keys(first).some(k => !['enabled','tokenAgeHoursBelow','sizeMultiplier'].includes(k))) throw Error('Invalid firstExposureSizing');
   const policy = volumePolicy(raw.volumeRatioPolicy, raw.volumeRatioShadowEnabled === true);
   const modes = Object.values(policy).map(rule => rule.mode);
-  return { ...values, firstExposureSizing: { ...first }, volumeRatioPolicy:policy,
+  return { ...values, ...guardSettings(raw), firstExposureSizing: { ...first }, volumeRatioPolicy:policy,
     volumeRatioShadowEnabled:modes.includes('shadow'), volumeRatioLiveEnabled:modes.includes('live'), entryPolicyInvalid:false };
 }
 

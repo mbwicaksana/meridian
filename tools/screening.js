@@ -9,6 +9,7 @@ import { load as loadPoolMemory } from "../pool-memory.js";
 import { confirmIndicatorPreset } from "./chart-indicators.js";
 import { assertGmgnAvailable, discoverGmgnPools, gmgnFetch } from "./gmgn.js";
 import { checkVolumeEntry } from '../volume-shadow.js';
+import { checkGuards } from '../guard-evidence.js';
 
 const DATAPI_JUP = "https://datapi.jup.ag/v1";
 
@@ -915,6 +916,12 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
   const eligible = [];
   for (const p of ordered) {
     if (eligible.length >= limit) break;
+    const guards = await checkGuards(p, config.screening, {stage:'screening',signal,log});
+    checkCurrent();
+    if (guards?.block) {
+      pushFilteredReason(filteredOut, p, guards.block.reason, 6);
+      continue;
+    }
     if (config.screening.volumeRatioLiveEnabled) {
       if (source !== 'gmgn' || !p.gmgn || !p.base?.mint) {
         pushFilteredReason(filteredOut, p, 'Volume policy requires GMGN evidence; defer', 6);
@@ -937,7 +944,7 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       p.volume_observation = check.observed;
     }
     // A previous enrichment must not grant risk authority in a later cycle.
-    eligible.push({ ...p, risk_checked: false, risk_coverage: 'unavailable', is_rugpull: null, is_wash: null });
+    eligible.push({ ...p, ...(guards && {guard_observation:guards.observed}), risk_checked: false, risk_coverage: 'unavailable', is_rugpull: null, is_wash: null });
   }
 
   if (config.screening.avoidPvpSymbols && eligible.length > 0) {

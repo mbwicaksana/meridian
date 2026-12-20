@@ -35,6 +35,8 @@ export async function getTokenInfo({ query }) {
     price: t.usdPrice,
     liquidity: t.liquidity,
     holders: t.holderCount,
+    traders_5m: t.stats5m?.numTraders ?? null,
+    updated_at: t.updatedAt ?? null,
     organic_score: t.organicScore,
     organic_label: t.organicScoreLabel,
     launchpad: t.launchpad,

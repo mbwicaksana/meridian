@@ -4,6 +4,8 @@ import vm from "node:vm";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import * as entryPolicy from "../pool-entry-policy.js";
+import * as guardEvidence from '../guard-evidence.js';
+import { guardSettings } from '../entry-guards.js';
 import * as entryRisk from '../token-entry-risk.js';
 import * as entryChecks from "../entry-tightening.js";
 import * as organicScore from "../organic-score.js";
@@ -27,6 +29,7 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
   const mocks = {
     "../config.js": { config },
     "../pool-entry-policy.js": entryPolicy,
+    '../guard-evidence.js': guardEvidence,
     '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../entry-tightening.js": entryChecks,
@@ -95,6 +98,20 @@ test("cron/manual/opportunity/force-fresh honor ban even with a warm cache", asy
 
 const reviewCandidate = { pool: "review-pool", name: "SYN", base: { mint: "review-mint" }, tvl: 10000,
   volatility: 3, bin_step: 100, gmgn_score: 10, fee_active_tvl_ratio: 1 };
+
+test('weak fee rejection frees the shortlist slot and policy edits invalidate the generation', async()=>{
+  const pools=[{...reviewCandidate,timeframe:'30m',fee_active_tvl_ratio:.49,organic_score:69,gmgn_score:1000},
+    {...reviewCandidate,pool:'other',timeframe:'30m',fee_active_tvl_ratio:.5,organic_score:69,base:{mint:'other-mint'}}];
+  const {api,config}=await fixture(async()=>({total:2,pools}));
+  Object.assign(config.screening,guardSettings({weakFeeOrganicGuard:{mode:'shadow'}}));
+  const first=await api.getTopCandidates({limit:1});
+  assert.equal(first.candidates[0].guard_observation.guard_weak_organic_hit,true);
+  config.screening.weakFeeOrganicGuard.mode='live';
+  assert.throws(()=>api.assertCandidateGenerationCurrent(first,{cooldown_epoch:0}),{code:'deferred_superseded'});
+  const next=await api.getTopCandidates({limit:1});
+  assert.equal(next.candidates[0].pool,'other');
+  assert.match(next.all_filtered[0].reason,/Weak fee/);
+});
 
 test('only live 30m needs screening candles, and a failed priority candidate frees a shortlist slot',async()=>{
   const at = new Date().toISOString();
