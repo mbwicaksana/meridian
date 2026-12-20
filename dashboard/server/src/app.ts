@@ -45,6 +45,11 @@ function enumValue<T extends string>(value: unknown, allowed: readonly T[], fall
   return value as T;
 }
 
+function currency(query: unknown) {
+  const unit = (query as Record<string,unknown>).currency;
+  return unit === undefined ? undefined : enumValue(unit,['SOL','USD'] as const,'USD');
+}
+
 export function buildApp(options: BuildOptions): FastifyInstance {
   const app = Fastify({ logger: true, bodyLimit: 16_384 });
   const { config } = options;
@@ -89,7 +94,8 @@ export function buildApp(options: BuildOptions): FastifyInstance {
   app.get("/api/meta", async () => {
     const meridianPackage = readJson(config.meridianRoot, "package.json") as { version?: string };
     const dashboardPackage = readJson(config.meridianRoot, "dashboard/package.json") as { version?: string };
-    return { meridianVersion: meridianPackage.version ?? "unknown", dashboardVersion: dashboardPackage.version ?? "unknown" };
+    const {solMode} = readJson(config.meridianRoot,'user-config.json') as {solMode?:boolean};
+    return { meridianVersion: meridianPackage.version ?? "unknown", dashboardVersion: dashboardPackage.version ?? "unknown", solMode };
   });
   function mandate() {
     const user = readJson(config.meridianRoot, "user-config.json") as { dryRun?: boolean | string };
@@ -162,6 +168,7 @@ export function buildApp(options: BuildOptions): FastifyInstance {
   app.get("/api/trades", async (request) => {
     const query = request.query as Record<string, unknown>;
     const input: TradeQuery = {
+      currency: currency(query),
       q: typeof (query.q ?? query.search) === "string" ? String(query.q ?? query.search).slice(0, 200) : undefined,
       outcome: typeof query.outcome === "string" ? query.outcome.slice(0, 80) : undefined,
       strategy: typeof query.strategy === "string" ? query.strategy.slice(0, 80) : undefined,
@@ -174,6 +181,7 @@ export function buildApp(options: BuildOptions): FastifyInstance {
       limit: integer(query.limit, 50, 1, 200), offset: integer(query.offset, 0, 0, 1_000_000),
     };
     const result = trades.query(input);
+    if (input.currency) return result;
     const state = readJson(config.meridianRoot, "state.json") as { positions?: Record<string, Record<string, unknown>> };
     return { ...result, items: result.items.map((item) => {
       const row = item as Record<string, unknown>;
@@ -197,7 +205,7 @@ export function buildApp(options: BuildOptions): FastifyInstance {
 
   app.get<{ Params: { position: string } }>("/api/trades/:position", async (request, reply) => {
     if (!/^[A-Za-z0-9]{20,100}$/.test(request.params.position)) return reply.code(400).send({ error: "Invalid position" });
-    const detail = trades.detail(request.params.position);
+    const detail = trades.detail(request.params.position,currency(request.query));
     if (!detail) return reply.code(404).send({ error: "Trade not found" });
     return detail;
   });
@@ -237,8 +245,9 @@ export function buildApp(options: BuildOptions): FastifyInstance {
     const keys = Object.keys(user).filter((key) => /enabled|interval|cron|poll|refresh/i.test(key));
     return { settings: redact(Object.fromEntries(keys.map((key) => [key, user[key]]))), smartWalletRefreshes: listSlice(readJson(config.meridianRoot, "smart-wallet-refresh-history.json"), "runs", 10, 0) };
   });
-  app.get("/api/performance", async () => trades.performance());
-  app.get("/api/performance/summary", async () => trades.performance());
+  for (const route of ['/api/performance','/api/performance/summary']) {
+    app.get(route, async request => currency(request.query)==='SOL' ? trades.nativeReport() : trades.performance());
+  }
   // v2.6.2: per-day P&L on the operator's local calendar (WIB, fixed UTC+7).
   app.get("/api/performance/calendar", async (request, reply) => {
     const query = request.query as Record<string, unknown>;
@@ -248,13 +257,13 @@ export function buildApp(options: BuildOptions): FastifyInstance {
     if (typeof month !== "string" || !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month)) {
       return reply.code(400).send({ error: "Invalid month; expected YYYY-MM" });
     }
-    return trades.calendar(month);
+    return currency(query)==='SOL' ? trades.nativeReport(month) : trades.calendar(month);
   });
   app.get<{ Params: { date: string } }>("/api/performance/calendar/:date", async (request, reply) => {
     if (!/^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/.test(request.params.date)) {
       return reply.code(400).send({ error: "Invalid date; expected YYYY-MM-DD" });
     }
-    return trades.calendarDay(request.params.date);
+    return currency(request.query)==='SOL' ? trades.nativeReport(request.params.date) : trades.calendarDay(request.params.date);
   });
   app.get("/api/screening", async () => {
     const decisions = readJson(config.meridianRoot, "decision-log.json") as { decisions?: unknown[] };

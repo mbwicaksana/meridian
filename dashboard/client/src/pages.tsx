@@ -5,6 +5,7 @@ import type { EChartsOption } from "echarts";
 import { api, asRecord, asRows, dateTime, timeOnly, humanizeCode, number, numeric, pct, queryString, ratePct, text, usd, type RecordValue } from "./api";
 import { Chart, DataTable, Drawer, EmptyState, ErrorState, JsonEvidence, LoadingState, Metric, PageHeader, Panel, Signed, StatusBadge, type SortDirection } from "./components";
 import { PerformanceCalendar } from "./PerformanceCalendar";
+import { Coverage, money, returnPct, useReportingCurrency, type Currency } from './ReportingCurrency';
 import { ClosePathSection, LiveRangeBadge } from "./ClosePath";
 import { HeliusQuota } from "./HeliusQuota";
 import { InventoryGuardStatus } from "./InventoryGuardStatus";
@@ -96,19 +97,21 @@ export function OverviewPage() {
 }
 
 const positionColumns: ColumnDef<RecordValue>[] = [
-  { header: "Pool", cell: ({ row }) => <strong>{pairValue(row.original)}</strong> },
-  { header: "State", cell: ({ row }) => <div className="cell-stack"><StatusBadge value={typeof row.original.in_range === "boolean" ? (row.original.in_range ? "in range" : "out of range") : find(row.original, "status", "range_status", "state") ?? "open"} /><LiveRangeBadge position={row.original} /></div> },
-  { header: "Bins", cell: ({ row }) => {
+  { id: "pool", header: "Pool", cell: ({ row }) => <strong>{pairValue(row.original)}</strong> },
+  { id: "state", header: "State", cell: ({ row }) => typeof row.original.in_range === "boolean"
+    ? <LiveRangeBadge position={row.original} />
+    : <div className="cell-stack"><StatusBadge value={find(row.original, "status", "range_status", "state") ?? "open"} /><LiveRangeBadge position={row.original} /></div> },
+  { id: "bins", header: "Bins", cell: ({ row }) => {
     const range = asRecord(row.original.bin_range);
     const below = range.bins_below;
     return typeof below === "number" ? number(below, 0) : "—";
   } },
-  { header: "Unrealized P&L", cell: ({ row }) => <div className={`cell-stack ${Number(pnlValue(row.original)) >= 0 ? "positive" : "negative"}`}><strong>{pct(pnlValue(row.original))}</strong><span>{usd(find(row.original, "pnl_true_usd", "pnl_usd", "net_pnl_usd"))}</span></div> },
-  { header: "Peak P&L", cell: ({ row }) => extremaCell(row.original, "peak") },
-  { header: "Lowest P&L", cell: ({ row }) => extremaCell(row.original, "lowest") },
-  { header: "Live yield", cell: ({ row }) => pct(find(row.original, "fee_per_tvl_24h")) },
-  { header: "Deposit", cell: ({ row }) => sol(Number(row.original.amount_sol) > 0 ? row.original.amount_sol : find(row.original, "deposit_sol")) },
-  { header: "Deployed", cell: ({ row }) => timeOnly(find(row.original, "deployed_at", "opened_at")) },
+  { id: "pnl", header: "Unrealized P&L", cell: ({ row }) => <div className={`cell-stack ${Number(pnlValue(row.original)) >= 0 ? "positive" : "negative"}`}><strong>{pct(pnlValue(row.original))}</strong><span>{usd(find(row.original, "pnl_true_usd", "pnl_usd", "net_pnl_usd"))}</span></div> },
+  { id: "peak", header: "Peak P&L", cell: ({ row }) => extremaCell(row.original, "peak") },
+  { id: "lowest", header: "Lowest P&L", cell: ({ row }) => extremaCell(row.original, "lowest") },
+  { id: "yield", header: "Live yield", cell: ({ row }) => pct(find(row.original, "fee_per_tvl_24h")) },
+  { id: "deposit", header: "Deposit", cell: ({ row }) => sol(Number(row.original.amount_sol) > 0 ? row.original.amount_sol : find(row.original, "deposit_sol")) },
+  { id: "deployed", header: "Deployed", cell: ({ row }) => timeOnly(find(row.original, "deployed_at", "opened_at")) },
 ];
 
 const positionHeaderHints: Record<string, string> = {
@@ -125,7 +128,9 @@ const positionHeaderHints: Record<string, string> = {
   deployed: "Deployment timestamp",
 };
 
-function PositionTable({ rows }: { rows: RecordValue[] }) { return <DataTable rows={rows} columns={positionColumns} empty="No live positions" headerHints={positionHeaderHints} />; }
+function PositionTable({ rows, onRowClick }: { rows: RecordValue[]; onRowClick?: (row: RecordValue) => void }) {
+  return <DataTable layout="positions" rows={rows} columns={positionColumns} onRowClick={onRowClick} empty={onRowClick ? "The live book is clear" : "No live positions"} headerHints={positionHeaderHints} />;
+}
 
 export function PositionsPage() {
   const query = useApi("/api/positions?open=true&limit=200", ["positions"], 5_000);
@@ -134,7 +139,7 @@ export function PositionsPage() {
   const totalUnrealized = find(summary, "total_unrealized_pnl_usd");
   const totalPeak = find(summary, "total_peak_unrealized_pnl_usd");
   const totalLowest = find(summary, "total_lowest_unrealized_pnl_usd");
-  return <div className="page"><PageHeader eyebrow="Capital in motion" title="Live positions" intro="Range health, accrued fees, and the precise persisted state of every open deployment." /><InventoryGuardStatus />{query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <><div className="position-metric-grid"><Metric label="Total Unrealized P&L" value={usd(totalUnrealized)} tone={Number(totalUnrealized) >= 0 ? "positive" : "negative"} note="Current P&L across open positions" /><Metric label="Total Peak Unrealized P&L" value={usd(totalPeak)} tone={Number(totalPeak) >= 0 ? "positive" : "negative"} note="Sum of each position's confirmed peak" /><Metric label="Total Lowest Unrealized P&L" value={usd(totalLowest)} tone={Number(totalLowest) >= 0 ? "positive" : "negative"} note="Sum of each position's confirmed low" /></div><Panel title={`${query.data?.rows.length ?? 0} active deployments`} kicker="Persisted registry"><DataTable rows={query.data?.rows ?? []} columns={positionColumns} onRowClick={setSelected} empty="The live book is clear" headerHints={positionHeaderHints} /></Panel></>}{selected && <Drawer title={pairValue(selected)} eyebrow="Position detail" onClose={() => setSelected(null)}><DetailList record={selected} /><h3>Range and guard evidence</h3><JsonEvidence value={find(selected, "guard", "range", "bin_range", "evidence") ?? selected} /></Drawer>}</div>;
+  return <div className="page"><PageHeader eyebrow="Capital in motion" title="Live positions" intro="Range health, accrued fees, and the precise persisted state of every open deployment." /><InventoryGuardStatus />{query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <><div className="position-metric-grid"><Metric label="Total Unrealized P&L" value={usd(totalUnrealized)} tone={Number(totalUnrealized) >= 0 ? "positive" : "negative"} note="Current P&L across open positions" /><Metric label="Total Peak Unrealized P&L" value={usd(totalPeak)} tone={Number(totalPeak) >= 0 ? "positive" : "negative"} note="Sum of each position's confirmed peak" /><Metric label="Total Lowest Unrealized P&L" value={usd(totalLowest)} tone={Number(totalLowest) >= 0 ? "positive" : "negative"} note="Sum of each position's confirmed low" /></div><Panel title={`${query.data?.rows.length ?? 0} active deployments`} kicker="Persisted registry"><PositionTable rows={query.data?.rows ?? []} onRowClick={setSelected} /></Panel></>}{selected && <Drawer title={pairValue(selected)} eyebrow="Position detail" onClose={() => setSelected(null)}><DetailList record={selected} /><h3>Range and guard evidence</h3><JsonEvidence value={find(selected, "guard", "range", "bin_range", "evidence") ?? selected} /></Drawer>}</div>;
 }
 
 function ledgerTime(value: unknown) {
@@ -143,13 +148,21 @@ function ledgerTime(value: unknown) {
   return clock ? <div className="ledger-time"><span>{day}</span><span>{clock}</span></div> : formatted;
 }
 
+function closeLabel(row: RecordValue) {
+  const reason = humanizeCode(find(row, "close_reason", "close_trigger", "decision_code"));
+  const trigger = row.trigger_pnl_currency;
+  return row.outcome_code === 'TRAILING_TP' && (trigger === 'SOL' || trigger === 'USD')
+    ? reason.replace(/^Trailing TP:/i, `Trailing TP (${trigger}):`) : reason;
+}
+
 export function TradesPage() {
+  const { unit, selector, ready } = useReportingCurrency();
   const [filters, setFilters] = useState({ search: "", outcome: "", from: "", to: "" });
   const [sort, setSort] = useState<{ column: string; direction: SortDirection }>({ column: "recorded_at", direction: "desc" });
   const [offset, setOffset] = useState(0);
   const limit = 50;
-  const path = `/api/trades${queryString({ ...filters, sort: sort.column, order: sort.direction, limit, offset })}`;
-  const query = useApi(path, ["trades", "history"]);
+  const path = `/api/trades${queryString({ ...filters, currency:unit, sort: sort.column, order: sort.direction, limit, offset })}`;
+  const query = useApi(ready ? path : '', ["trades", "history"], 60_000);
   // v2.4.0: outcome options are derived from the real distribution instead of a
   // hardcoded list that omitted roughly half of the ledger.
   const performance = useApi("/api/performance", []);
@@ -160,56 +173,67 @@ export function TradesPage() {
     return params.get("position") ? { position: params.get("position"), close_attempt_id: params.get("close_attempt_id") } : null;
   });
   const total = Number(query.data?.record.total ?? 0);
-  useEffect(() => setOffset(0), [filters, sort]);
+  useEffect(() => setOffset(0), [filters, sort, unit]);
+  const resultCell = (amount:unknown, percent:unknown) => <div className="cell-stack" title={money(amount,unit)}>
+    <Signed value={percent}><strong>{returnPct(percent)}</strong></Signed><span>{money(amount,unit,true)}</span>
+  </div>;
+  const observed = (value:unknown) => resultCell(asRecord(value).amount,asRecord(value).pct);
   const columns: ColumnDef<RecordValue>[] = [
     { id: "deployed_at", header: "Deployed", cell: ({ row }) => ledgerTime(find(row.original, "deployed_at", "opened_at")) },
     { id: "recorded_at", header: "Closed", cell: ({ row }) => ledgerTime(find(row.original, "recorded_at", "closed_at", "settled_at", "timestamp")) },
     { id: "hold", header: "Hold", cell: ({ row }) => { const minutes = Number(nestedFind(row.original, "minutes_held")); if (Number.isFinite(minutes)) return text(minutes >= 60 ? `${Math.floor(minutes / 60)}h ${Math.round(minutes % 60)}m` : `${Math.round(minutes)}m`); const d = new Date(String(find(row.original, "deployed_at", "opened_at") ?? "")).getTime(); const c = new Date(String(find(row.original, "recorded_at", "closed_at", "settled_at", "timestamp") ?? "")).getTime(); if (!Number.isFinite(d) || !Number.isFinite(c) || c < d) return text(null); const mins = Math.round((c - d) / 60000); return text(mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins}m`); } },
     { id: "pair", header: "Pool", cell: ({ row }) => <strong>{pairValue(row.original)}</strong> },
-    { id: "pnl_pct", header: "Result", cell: ({ row }) => <div className="cell-stack"><Signed value={pnlValue(row.original)}><strong>{pct(pnlValue(row.original))}</strong></Signed><span>{usd(find(row.original, "pnl_usd"))}</span></div> },
-    { id: "peak", header: "Peak P&L", cell: ({ row }) => extremaCell(row.original, "peak") },
-    { id: "lowest", header: "Lowest P&L", cell: ({ row }) => extremaCell(row.original, "lowest") },
-    { id: "fees", header: "Fees", cell: ({ row }) => usd(find(row.original, "fees_earned_usd", "fees_usd")) },
-    { id: "close", header: "Close", cell: ({ row }) => <span className="truncate">{humanizeCode(find(row.original, "close_reason", "close_trigger", "decision_code"))}</span> },
+    { id: "pnl_pct", header: "Result", cell: ({ row }) => resultCell(row.original.result,row.original.result_pct) },
+    { id: "peak", header: "Peak P&L", cell: ({ row }) => observed(row.original.observed_peak) },
+    { id: "lowest", header: "Lowest P&L", cell: ({ row }) => observed(row.original.observed_lowest) },
+    { id: "fees", header: "Fees", cell: ({ row }) => <span title={money(row.original.fees,unit)}>{money(row.original.fees,unit,true)}</span> },
+    { id: "close", header: "Close", cell: ({ row }) => <span className="truncate">{closeLabel(row.original)}</span> },
   ];
   const headerHints: Record<string, string> = {
     pnl_pct: "Authoritative settled result for the closed position.",
-    peak: "Highest confirmed unrealized P&L while the position was open.",
-    lowest: "Lowest confirmed unrealized P&L while the position was open.",
+    peak: `Highest observed ${unit} return before settlement.`,
+    lowest: `Lowest observed ${unit} return before settlement.`,
     hold: "Time between deploy and close.",
   };
-  return <div className="page"><PageHeader eyebrow="Auditable execution" title="Trade history" intro="Filter the settled ledger, then inspect what the agent knew at deployment, what fired at close, and what settlement proved." />
+  return <div className="page"><PageHeader eyebrow="Auditable execution" title="Trade history" actions={selector} intro={`Results and fees in ${unit}. Peak and lowest reflect observations before settlement. A dash means no verified data.`} />
     <Panel title="Find a trade" kicker="Rich filters"><div className="filters trade-filters"><label><span>Pool or position</span><input value={filters.search} onChange={(e) => setFilters({ ...filters, search: e.target.value })} placeholder="Name or address" title="Search by pool name or position address" /></label><label><span>Outcome</span><select value={filters.outcome} onChange={(e) => setFilters({ ...filters, outcome: e.target.value })} title="Filter by close outcome"><option value="">All outcomes</option>{outcomes.map(([code, count]) => <option key={code} value={code}>{humanizeCode(code)} ({number(count, 0)})</option>)}</select></label><label><span>From</span><input type="date" value={filters.from} onChange={(e) => setFilters({ ...filters, from: e.target.value })} title="Start date, inclusive" /></label><label><span>To</span><input type="date" value={filters.to} onChange={(e) => setFilters({ ...filters, to: e.target.value })} title="End date, inclusive" /></label></div></Panel>
     {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <Panel title={`${total.toLocaleString()} ledger entries`} kicker={total ? `Showing ${offset + 1}-${Math.min(offset + limit, total)}` : "No matching records"} action={<div className="button-row"><button className="button secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - limit))}>Previous</button><button className="button secondary" disabled={offset + limit >= total} onClick={() => setOffset(offset + limit)}>Next</button></div>}>
-      <div className="trade-ledger">
+      <div className="trade-ledger" data-currency={unit}>
         <DataTable rows={query.data?.rows ?? []} columns={columns} onRowClick={setSelected} empty="No trades match these filters" headerHints={headerHints} caption="Settled trade ledger" serverSort={{ sortable: ["recorded_at", "pnl_pct", "pnl_usd", "pair"], active: sort.column, direction: sort.direction, onChange: (column, direction) => setSort({ column, direction }) }} />
       </div>
     </Panel>}
-    {selected && <TradeDrawer trade={selected} onClose={() => setSelected(null)} />}</div>;
+    {selected && <TradeDrawer trade={selected} unit={unit} onClose={() => setSelected(null)} />}</div>;
 }
 
-function TradeDrawer({ trade, onClose }: { trade: RecordValue; onClose: () => void }) {
+function TradeDrawer({ trade, unit, onClose }: { trade: RecordValue; unit:Currency; onClose: () => void }) {
   const id = text(find(trade, "id", "position", "position_address"), "");
-  const detail = useApi(id ? `/api/trades/${encodeURIComponent(id)}` : "", ["trade"]);
+  const detail = useApi(id ? `/api/trades/${encodeURIComponent(id)}?currency=${unit}` : "", ["trade"]);
   const envelope = detail.data?.record ?? {};
   const record = Object.keys(asRecord(envelope.record)).length ? asRecord(envelope.record) : trade;
   const deployment = find(record, "deploy", "deployment", "deploy_evidence", "filter_snapshot", "config_evidence");
   const close = asRecord(record.close);
   const settlement = find(close, "settlement", "close_settlement", "reconciliation") ?? find(record, "settlement", "close_settlement", "reconciliation");
-  const settledPct = find(asRecord(settlement), "settled_pnl_pct", "pnl_pct") ?? pnlValue(trade);
-  const settledUsd = find(asRecord(settlement), "settled_pnl_usd", "pnl_usd") ?? find(trade, "pnl_usd");
+  const summary = asRecord(envelope.summary);
+  const settledPct = summary.result_pct;
+  const result = summary.result;
+  const basis = unit==='SOL' ? summary.initial_sol : summary.initial_value_usd;
+  // Legacy triggers did not identify their unit. Their "USD" field may be SOL.
+  const triggerUnit = close.trigger_pnl_currency==='SOL' || close.trigger_pnl_currency==='USD' ? close.trigger_pnl_currency : null;
+  const triggerPct = triggerUnit ? close.trigger_pnl_pct : null;
+  const triggerLabel = triggerPct==null ? 'Return unavailable' : `${returnPct(triggerPct)} (recorded)`;
   const requestedAttempt = trade.close_attempt_id;
   const attemptMismatch = requestedAttempt != null && requestedAttempt !== (record.close_attempt_id ?? asRecord(envelope.summary).close_attempt_id);
   return <Drawer title={pairValue(asRecord(record.market)) || pairValue(trade)} eyebrow="Trade evidence" onClose={onClose}>
     {detail.isLoading && <LoadingState label="Loading complete evidence" />}
     {detail.isError && <ErrorState error={detail.error} retry={() => detail.refetch()} />}
     {attemptMismatch && <p className="inline-error">This ledger record does not match the linked close attempt. Its settlement must not be used for that productivity comparison.</p>}
-    <DownloadPnlCard disabledReason={detail.isLoading || detail.isFetching ? "Loading trade detail…" : detail.isError ? "Trade detail could not be loaded." : attemptMismatch ? "Close-attempt identity does not match." : !Object.keys(asRecord(envelope.record)).length ? "Complete trade detail is unavailable." : undefined} data={{ title: pairValue(asRecord(record.market)) || pairValue(trade), date: cardTime(find(close, "recorded_at") ?? find(trade, "recorded_at", "closed_at", "settled_at")), value: cardNumber(settledUsd), unit: "USD", filename: `meridian-trade-${safeCardId(id)}-${safeCardId(record.close_attempt_id ?? asRecord(envelope.summary).close_attempt_id)}.png`, details: [["Return", pct(settledPct)], ["Hold duration", cardNumber(nestedFind(record, "minutes_held") ?? nestedFind(trade, "minutes_held")) == null ? "—" : `${number(nestedFind(record, "minutes_held") ?? nestedFind(trade, "minutes_held"), 0)}m`], ["Exit reason", humanizeCode(find(close, "close_reason", "decision_code") ?? find(trade, "outcome_code"))]] }} />
-    <div className="result-callout"><span>Settled result{attemptMismatch ? " (different or unknown attempt)" : ""}</span><Signed value={settledPct}><strong>{pct(settledPct)}</strong></Signed><small>{usd(settledUsd)}</small></div>
-    <h3>Close trigger vs settlement</h3><div className="comparison"><div><span>Agent trigger</span><strong>{humanizeCode(find(close, "close_reason", "decision_code"))}</strong><p>{pct(find(close, "trigger_pnl_pct"))} at {dateTime(find(close, "trigger_time", "triggered_at"))}</p></div><div><span>Chain settlement</span><strong>{humanizeCode(find(asRecord(settlement), "status", "source") ?? find(trade, "settlement_status"))}</strong><p>{pct(settledPct)} recorded {dateTime(find(close, "recorded_at"))}</p></div></div>
-    <ClosePathSection position={id} settlement={asRecord(settlement)} settledPct={settledPct} />
+    <DownloadPnlCard disabledReason={detail.isLoading || detail.isFetching ? "Loading trade detail…" : detail.isError ? "Trade detail could not be loaded." : attemptMismatch ? "Close-attempt identity does not match." : result==null ? `${unit} settlement unavailable.` : !Object.keys(asRecord(envelope.record)).length ? "Complete trade detail is unavailable." : undefined} data={{ title: pairValue(asRecord(record.market)) || pairValue(trade), date: cardTime(close.recorded_at), value: cardNumber(result), unit, filename: `meridian-trade-${safeCardId(id)}-${safeCardId(record.close_attempt_id ?? summary.close_attempt_id)}-${unit}.png`, details: [["Return", returnPct(settledPct)], ["Hold duration", cardNumber(nestedFind(record, "minutes_held") ?? nestedFind(trade, "minutes_held")) == null ? "—" : `${number(nestedFind(record, "minutes_held") ?? nestedFind(trade, "minutes_held"), 0)}m`], ["Exit reason", humanizeCode(find(close, "close_reason", "decision_code") ?? find(trade, "outcome_code"))]] }} />
+    <div className="result-callout"><span>Settled result · {unit}{attemptMismatch ? " (different or unknown attempt)" : ""}</span><Signed value={settledPct}><strong>{returnPct(settledPct)}</strong></Signed><small>{money(result,unit)}</small></div>
+    <dl className="definition-list">{Object.entries({Deposits:basis,Withdrawals:unit==='SOL'?summary.final_sol:asRecord(settlement).final_value_usd,Fees:summary.fees,Peak:asRecord(summary.observed_peak).amount,Lowest:asRecord(summary.observed_lowest).amount}).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{money(value,unit)}</dd></div>)}</dl>
+    <h3>Close trigger vs settlement</h3><div className="comparison"><div><span>Agent trigger{triggerUnit && ` · ${triggerUnit}`}</span><strong>{humanizeCode(find(close, "close_reason", "decision_code"))}</strong><p>{triggerLabel} at {dateTime(find(close, "trigger_time", "triggered_at"))}</p></div><div><span>Meteora settlement · {unit}</span><strong>{result==null?'Unavailable':humanizeCode(summary.settlement_status)}</strong><p>{returnPct(settledPct)} recorded {dateTime(close.recorded_at)}</p></div></div>
+    <ClosePathSection settlement={asRecord(settlement)} observed={asRecord(summary.observed_path)} unit={unit} deployedAt={summary.deployed_at} />
     <h3>Deployment filter and config evidence</h3>{deployment ? <JsonEvidence value={deployment} /> : <EmptyState title="No deployment evidence attached" detail="This trade predates evidence capture or the API omitted the snapshot." />}
-    <h3>Complete record</h3><JsonEvidence value={record} />
+    <h3>Original record · USD settlement</h3><JsonEvidence value={record} />
   </Drawer>;
 }
 
@@ -217,13 +241,14 @@ const curveDate = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Jakarta", d
 const curveAmount = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 
 export function PerformancePage() {
-  const query = useApi("/api/performance", ["series", "trades", "points"]);
+  const {unit, selector, ready} = useReportingCurrency();
+  const query = useApi(ready ? `/api/performance?currency=${unit}` : '', ["series", "trades", "points"],60_000);
   const rows = query.data?.rows ?? [];
   const summary = query.data?.record ?? {};
   const option = useMemo<EChartsOption>(() => ({
     animation: false,
     grid: { left: 2, right: 6, top: 10, bottom: 4, outerBoundsMode: "same" },
-    tooltip: { trigger: "axis", confine: true, valueFormatter: value => usd(value) },
+    tooltip: { trigger: "axis", confine: true, valueFormatter: value => money(value,unit) },
     xAxis: {
       type: "category", boundaryGap: false,
       data: rows.map(row => text(find(row, "date", "timestamp", "closed_at"))),
@@ -233,30 +258,31 @@ export function PerformancePage() {
     },
     yAxis: {
       type: "value", splitNumber: 4,
-      axisLabel: { color: "#8e8b82", fontSize: 10, formatter: value => curveAmount.format(value) },
+      axisLabel: { color: "#8e8b82", fontSize: 10, formatter: value => unit==='SOL' ? number(value,3) : curveAmount.format(value) },
       splitLine: { lineStyle: { color: "rgba(142,139,130,.18)" } },
     },
     series: [{ type: "line", name: "Realized P&L", smooth: false, showSymbol: false,
       lineStyle: { color: "#cc785c", width: 2.5 }, areaStyle: { color: "rgba(204,120,92,.12)" },
-      data: rows.map(row => numeric(find(row, "cumulative_pnl_usd", "equity", "pnl_usd"))),
+      data: rows.map(row => numeric(row[unit==='SOL'?'cumulative_pnl_sol':'cumulative_pnl_usd'])),
     }],
-  }), [rows]);
+  }), [rows,unit]);
   return <div className="page performance-page">
-    <PageHeader eyebrow="Closed trades" title="Performance" intro="Realized P&L, win rate and outcomes across all closed trades." />
-    {query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <>
+    <PageHeader eyebrow="Closed trades" title="Performance" actions={selector} intro={`Realized P&L and win rate based on ${unit} settlements. Times are shown in WIB.`} />
+    {!ready || query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <>
+      <Coverage missing={summary.missing}/>
       <div className="metric-grid">
-        <Metric label="Net realized" value={usd(find(summary, "net_pnl_usd", "realized_pnl_usd"))} />
+        <Metric label={`Net realized · ${unit}`} value={money(summary[unit==='SOL'?'net_pnl_sol':'net_pnl_usd'],unit,true)} />
         <Metric label="Win rate" value={pct(find(summary, "win_rate", "winRate"))} />
         <Metric label="Closed trades" value={number(find(summary, "total"), 0)} />
         <Metric label="Snapshot coverage" value={pct(find(summary, "snapshot_coverage_pct"))} />
       </div>
-      <Panel title="Cumulative P&L" kicker="All time · USD · WIB (UTC+7)">
+      <Panel title="Cumulative P&L" kicker={`All time · ${unit} · WIB (UTC+7)`}>
         {rows.length ? <Chart option={option} ariaLabel="Cumulative realized return chart" /> : <EmptyState title="No performance series yet" />}
       </Panel>
-      <PerformanceCalendar />
+      <PerformanceCalendar unit={unit} />
       <div className="split">
         <Panel title="Outcome distribution" kicker="Quality"><dl className="definition-list">{Object.entries(asRecord(find(summary, "outcomes", "distribution"))).sort((a, b) => Number(b[1]) - Number(a[1])).map(([code, count]) => <div key={code}><dt>{humanizeCode(code)}</dt><dd>{number(count, 0)}</dd></div>)}</dl></Panel>
-        <Panel title="Ledger quality" kicker="Coverage"><dl className="definition-list"><div><dt>Wins</dt><dd>{number(find(summary, "wins"), 0)}</dd></div><div><dt>Losses</dt><dd>{number(find(summary, "losses"), 0)}</dd></div><div><dt>Average P&amp;L</dt><dd>{pct(find(summary, "avg_pnl_pct"))}</dd></div><div><dt>Snapshot coverage</dt><dd>{pct(find(summary, "snapshot_coverage_pct"))}</dd></div></dl></Panel>
+        <Panel title="Ledger quality" kicker="Coverage"><dl className="definition-list"><div><dt>Wins</dt><dd>{number(find(summary, "wins"), 0)}</dd></div><div><dt>Losses</dt><dd>{number(find(summary, "losses"), 0)}</dd></div><div><dt>Average P&amp;L</dt><dd>{returnPct(summary.avg_pnl_pct)}</dd></div><div><dt>Snapshot coverage</dt><dd>{pct(find(summary, "snapshot_coverage_pct"))}</dd></div></dl></Panel>
       </div>
     </>}
   </div>;
@@ -349,7 +375,7 @@ export function CollectionPage({ definition }: { definition: CollectionDefinitio
     { header: "Recorded", cell: ({ row }) => dateTime(find(row.original, ...definition.time)) },
     { header: "Reference", cell: ({ row }) => <span className="mono truncate">{text(find(row.original, "id", "position", "pool", "address"))}</span> },
   ];
-  return <div className="page"><PageHeader eyebrow={definition.eyebrow} title={definition.title} intro={definition.intro} />{query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <Panel title={`${query.data?.rows.length ?? 0} records`} kicker="Operational archive"><DataTable rows={query.data?.rows ?? []} columns={columns} onRowClick={setSelected} empty={definition.empty} /></Panel>}{selected && <Drawer eyebrow={definition.eyebrow} title={text(find(selected, ...definition.primary), "Record detail")} onClose={() => setSelected(null)}><DetailList record={selected} /><h3>Source evidence</h3><JsonEvidence value={selected} /></Drawer>}</div>;
+  return <div className="page"><PageHeader eyebrow={definition.eyebrow} title={definition.title} intro={definition.intro} />{query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <Panel title={`${query.data?.rows.length ?? 0} records`} kicker="Operational archive"><DataTable layout="records" rows={query.data?.rows ?? []} columns={columns} onRowClick={setSelected} empty={definition.empty} /></Panel>}{selected && <Drawer eyebrow={definition.title} title={text(find(selected, ...definition.secondary), "Record detail")} onClose={() => setSelected(null)}><DetailList record={selected} /><h3>Source evidence</h3><JsonEvidence value={selected} /></Drawer>}</div>;
 }
 
 export const collectionDefinitions: Record<string, CollectionDefinition> = {

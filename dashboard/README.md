@@ -84,6 +84,23 @@ per-agent systemd templates must not be enabled alongside PM2 ownership.
 
 ## Data Coverage
 
+Trade History and Performance share a browser preference for SOL or USD. The
+initial preference follows `solMode`. USD reads the original settlement. SOL
+uses Meteora's closed-position SOL withdrawals plus fees minus deposits,
+checked against native P&L and return. These are LP returns, not changes in
+wallet balance after transaction costs and subsequent swaps. Missing native
+settlements are excluded from SOL statistics and counted separately.
+
+The dashboard maintains a private `<databasePath>.returns.sqlite` cache. The
+server checks the last 48 hours every minute. To populate historical settlements
+and observed paths on a new installation or retry older gaps, run
+`node server/dist/src/sync-returns.js` from `dashboard/` after building, with
+the same root and database environment as the server. This reads the local
+ledger, retained snapshot logs and the public Meteora closed-position API.
+Peak and lowest use available pre-close ticks, not settlement or exit triggers.
+For older records without SOL ticks, reconstruction uses the price at each
+observation and requires the balances and fees to reconcile with the deposit.
+
 - `trade-history/index.json` supplies the indexed trade ledger.
 - Individual records supply deploy snapshots, close triggers, and final settlement evidence.
 - Legacy trades may have `snapshot_status=unavailable_legacy`; the UI exposes snapshot coverage explicitly.

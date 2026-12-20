@@ -5,6 +5,23 @@ import path from "node:path";
 import test from "node:test";
 import { TradeReadModel } from "../src/read-model.js";
 
+test('the ledger keeps the recorded trailing trigger unit across currency switches and leaves legacy units unknown', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meridian-trigger-'));
+  const history = path.join(root,'trade-history');
+  fs.mkdirSync(history);
+  const trades = ['A','B','C'].map(position => ({position,recorded_at:'2026-12-20T05:56:22Z',outcome_code:'TRAILING_TP',json_file:`${position}.json`}));
+  fs.writeFileSync(path.join(history,'index.json'), JSON.stringify({trades}));
+  for (const t of trades) fs.writeFileSync(path.join(history,t.json_file), JSON.stringify({position:t.position,
+    close:{recorded_at:t.position==='B'?'2026-12-01T00:00:00Z':t.recorded_at,trigger_pnl_currency:t.position==='C'?undefined:'SOL'}}));
+  const model = new TradeReadModel(root,path.join(root,'read.sqlite'));
+  try {
+    for (const currency of ['SOL','USD'] as const) {
+      const rows = model.query({currency}).items as {trigger_pnl_currency?:string|null}[];
+      assert.deepEqual(rows.map(r=>r.trigger_pnl_currency??null),['SOL',null,null]);
+    }
+  } finally {model.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
 test("trade index rebuilds, filters, sorts, and loads safe details", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "meridian-dashboard-"));
   const history = path.join(root, "trade-history");

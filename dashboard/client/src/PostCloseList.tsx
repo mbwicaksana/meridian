@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { EChartsOption } from "echarts";
 import { api, asRecord, asRows, dateTime, number, usd } from "./api";
-import { Chart, DataTable, Drawer, ErrorState, LoadingState, Metric, PageHeader, Panel } from "./components";
+import { Chart, DataTable, Drawer, ErrorState, LoadingState, Metric, PageHeader, Pagination, Panel } from "./components";
 
 const time = (v: number) => new Date(v).toLocaleString("en-GB", { timeZone: "Asia/Jakarta", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
 export function PostCloseListPage() {
@@ -13,9 +13,13 @@ export function PostCloseListPage() {
   const running = job.status === "running";
   const [selected, setSelected] = useState("");
   const [filter, setFilter] = useState("ALL");
+  const [offset, setOffset] = useState(0);
   const list = useQuery({ queryKey: ["/api/post-close"], queryFn: () => api("/api/post-close"), refetchInterval: 60000 });
   const detail = useQuery({ queryKey: ["post-close", selected], queryFn: () => api(`/api/post-close/${encodeURIComponent(selected)}`), enabled: !!selected, retry: false, staleTime: 300000 });
   const rows = asRows(list.data, ["trades"]);
+  const filtered = rows.filter(r => filter === "ALL" || r.outcome === filter);
+  const pageSize = 20;
+  const pageOffset = offset < filtered.length ? offset : 0;
   const data = asRecord(detail.data);
   const diagnostics = asRecord(data.diagnostics);
   useEffect(() => {
@@ -28,9 +32,9 @@ export function PostCloseListPage() {
   const points = asRows(data.points);
   const lower = Number(range.min), upper = Number(range.max);
   const option: EChartsOption = {
-    tooltip: { trigger: "axis", valueFormatter: v => v == null || !Number.isFinite(Number(v)) ? "No candle data" : `${Number(v).toFixed(2)} bins` },
-    grid: { left: 65, right: 30, bottom: 90, top: 40 },
-    xAxis: { type: "time", axisLabel: { formatter: (v: number) => time(v) } },
+    tooltip: { trigger: "axis", confine: true, valueFormatter: v => v == null || !Number.isFinite(Number(v)) ? "No candle data" : `${Number(v).toFixed(2)} bins` },
+    grid: { left: 42, right: 16, bottom: 86, top: 40 },
+    xAxis: { type: "time", splitNumber: 4, axisLabel: { hideOverlap: true, fontSize: 10, lineHeight: 14, formatter: (v: number) => time(v).replace(", ", "\n") } },
     yAxis: { type: "value", name: "Bins above lower boundary", scale: true },
     dataZoom: [{ type: "inside" }, { type: "slider", bottom: 5, labelFormatter: (v: number) => time(v) }],
     series: [{ type: "line", name: "Candle close", showSymbol: false, connectNulls: true,
@@ -52,10 +56,11 @@ export function PostCloseListPage() {
         {fetchAll.isError && <p className="inline-error">{fetchAll.error.message}</p>}{batch.isError && <p className="inline-error">Progress unavailable: {batch.error.message}</p>}
       </div>
     </Panel>
-    <Panel title={`Closed trades (${rows.length})`} action={<select aria-label="Outcome filter" value={filter} onChange={e => setFilter(e.target.value)}><option value="ALL">All outcomes</option><option value="STOP_LOSS">Stop Loss</option><option value="RECOVERY_GUARD">Recovery Guard</option></select>}>
-      {list.isLoading ? <LoadingState /> : list.isError ? <ErrorState error={list.error} /> : <DataTable rows={rows.filter(r => filter === "ALL" || r.outcome === filter)} columns={[
+    <Panel title={`Closed trades (${filtered.length})`} action={<select aria-label="Outcome filter" value={filter} onChange={e => { setFilter(e.target.value); setOffset(0); }}><option value="ALL">All outcomes</option><option value="STOP_LOSS">Stop Loss</option><option value="RECOVERY_GUARD">Recovery Guard</option></select>}>
+      <Pagination total={filtered.length} offset={pageOffset} size={pageSize} onChange={setOffset} />
+      {list.isLoading ? <LoadingState /> : list.isError ? <ErrorState error={list.error} /> : <DataTable layout="post-close" rows={filtered.slice(pageOffset, pageOffset + pageSize)} columns={[
         { header: "Trade", cell: ({ row }) => <button className="text-link" onClick={() => setSelected(String(row.original.position))}>{String(row.original.name)} →</button> },
-        { header: "Outcome", accessorKey: "outcome" },
+        { header: "Outcome", accessorKey: "outcome", cell: ({ getValue }) => String(getValue() ?? "—").replaceAll("_", " ") },
         { header: "Closed · WIB", cell: ({ row }) => dateTime(row.original.closed) },
         { header: "Deposit", cell: ({ row }) => `${number(row.original.amount, 2)} SOL` },
         { header: "Settled P&L", cell: ({ row }) => usd(row.original.pnl) },

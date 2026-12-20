@@ -31,12 +31,12 @@ export function renderPnlCard(data: PnlCardData): HTMLCanvasElement {
   }
   line("MERIDIAN", 115, 32, "#c6d5e9");
   line(data.title, 245, 48); line(data.date, 300, 25, "#a6b6cf");
-  const value = data.value == null ? "—" : `${data.value < 0 ? "-" : "+"}${data.unit === "USD" ? "$" : ""}${Math.abs(data.value).toLocaleString("en-US", { minimumFractionDigits: data.unit === "SOL" ? 3 : 2, maximumFractionDigits: data.unit === "SOL" ? 3 : 2 })}${data.unit === "SOL" ? " SOL" : ""}`;
+  const value = data.value == null ? "—" : `${data.value < 0 ? "-" : "+"}${data.unit === "USD" ? "$" : ""}${Math.abs(data.value).toLocaleString("en-US", { minimumFractionDigits: data.unit === "SOL" ? 3 : 2, maximumFractionDigits: data.unit === "SOL" ? 8 : 2 })}${data.unit === "SOL" ? " SOL" : ""}`;
   c.save(); c.shadowColor = accent; c.shadowBlur = 28; line(value, data.details?.length ? 470 : 570, 112, accent, true); c.restore();
   if (data.details?.length) {
     c.fillStyle = "#ffffff09"; c.strokeStyle = "#ffffff19"; c.beginPath(); c.roundRect(70, 540, 940, 330, 28); c.fill(); c.stroke();
     data.details.forEach(([label, value], i) => { line(`${label}   ${value}`, 600 + i * 63, 27, "#d4deee"); });
-    line("Settled trade ledger · USD", 935, 23, "#a6b6cf");
+    line(`Settled trade ledger · ${data.unit}`, 935, 23, "#a6b6cf");
   }
   line("MERIDIAN / P&L REPORT", 1010, 20, "#92a4be");
   return canvas;

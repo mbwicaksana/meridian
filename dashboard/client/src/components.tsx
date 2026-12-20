@@ -24,7 +24,7 @@ export const navigation = [
 ] as const;
 
 function Mark() {
-  return <span className="mark" aria-hidden="true">✳</span>;
+  return <img className="mark" src="/meridian.svg" width="36" height="36" alt="" />;
 }
 
 export function AppShell() {
@@ -45,7 +45,7 @@ export function AppShell() {
   return (
     <div className="app-shell">
       <aside className={menuOpen ? "sidebar open" : "sidebar"}>
-        <div className="brand"><Mark /><div><strong>Meridian</strong><span>Editorial operations · v{meta.data?.dashboardVersion ?? "…"}</span></div></div>
+        <a className="brand" href="/"><Mark /><div><strong>Meridian</strong><span>Editorial operations · v{meta.data?.dashboardVersion ?? "…"}</span></div></a>
         <nav aria-label="Primary navigation">
           {navigation.map((item, index) => (
             <a key={item.to} href={item.to} className={item.to === pathname ? "active" : undefined} title={item.hint}>
@@ -57,7 +57,12 @@ export function AppShell() {
       </aside>
       <div className="workspace">
         <header className="topbar">
-          <button className="menu-button" onClick={() => setMenuOpen((value) => !value)} aria-label="Toggle navigation">Menu</button>
+          <div className="mobile-brand">
+            <button className="menu-button" onClick={() => setMenuOpen((value) => !value)} aria-label="Toggle navigation" aria-expanded={menuOpen}>
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true"><path d="M2 5h16M2 10h16M2 15h16" /></svg>
+            </button>
+            <a href="/" aria-label="Meridian overview"><Mark />Meridian</a>
+          </div>
           <span className="crumb">Meridian / <strong>{active}</strong></span>
           <div className="topbar-end"><div className="topbar-meta"><span>Meridian v{meta.data?.meridianVersion ?? "…"}</span><span className="network">SOL</span></div><div className="theme-switch" role="group" aria-label="Color theme"><button className={theme === "light" ? "active" : undefined} aria-pressed={theme === "light"} onClick={() => setTheme("light")}><span aria-hidden="true">☼</span> Light</button><button className={theme === "dark" ? "active" : undefined} aria-pressed={theme === "dark"} onClick={() => setTheme("dark")}><span aria-hidden="true">◐</span> Dark</button></div></div>
         </header>
@@ -149,6 +154,18 @@ export function ErrorState({ error, retry }: { error: Error; retry?: () => void 
 }
 
 export type SortDirection = "asc" | "desc";
+
+export function Pagination({ offset, total, size, onChange }: {
+  offset: number; total: number; size: number; onChange: (offset: number) => void;
+}) {
+  if (total <= size) return null;
+  return <div className="pagination">
+    <button className="button secondary" disabled={!offset} onClick={() => onChange(Math.max(0, offset - size))}>Previous</button>
+    <span aria-live="polite">{offset + 1}–{Math.min(offset + size, total)} of {total.toLocaleString()}</span>
+    <button className="button secondary" disabled={offset + size >= total} onClick={() => onChange(offset + size)}>Next</button>
+  </div>;
+}
+
 export interface ServerSort {
   /** Column ids the server can order by. */
   sortable: readonly string[];
@@ -168,7 +185,8 @@ export interface ServerSort {
  * `serverSort` drives server-side ordering; `clientSort` enables local ordering
  * for views whose data is not paginated by the server.
  */
-export function DataTable({ rows, columns, onRowClick, empty, headerHints, caption, serverSort, clientSort = false }: {
+export function DataTable({ rows, columns, onRowClick, empty, headerHints, caption, serverSort, clientSort = false, layout }: {
+  layout?: "positions" | "journeys" | "post-close" | "records";
   rows: RecordValue[];
   columns: ColumnDef<RecordValue>[];
   onRowClick?: (row: RecordValue) => void;
@@ -207,7 +225,7 @@ export function DataTable({ rows, columns, onRowClick, empty, headerHints, capti
     if (clientSort) table.getColumn(columnId)?.toggleSorting();
   };
   return (
-    <div className="table-scroll">
+    <div className="table-scroll" data-layout={layout}>
       <table>
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
@@ -298,7 +316,7 @@ export function Drawer({ title, eyebrow, children, onClose }: { title: string; e
   const focusable = useCallback(() => {
     if (!panel.current) return [] as HTMLElement[];
     return Array.from(panel.current.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
     )).filter((element) => element.offsetParent !== null || element === document.activeElement);
   }, []);
 

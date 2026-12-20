@@ -3,8 +3,12 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { resolveInside } from "./security.js";
 import type { AssessmentEvidence } from "./assessment-evidence.js";
+import { openReturns, returnsPath } from './returns.js';
+
+export type Currency = 'SOL' | 'USD';
 
 export interface TradeQuery {
+  currency?: Currency;
   q?: string;
   outcome?: string;
   strategy?: string;
@@ -86,6 +90,14 @@ export class TradeReadModel {
       CREATE INDEX IF NOT EXISTS trades_pnl_pct ON trades(pnl_pct);
       CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
+    const file = returnsPath(databasePath);
+    openReturns(file).close();
+    this.db.prepare('ATTACH DATABASE ? AS native').run(file);
+    this.db.exec(`CREATE TEMP VIEW ledger AS SELECT t.*, s.initial_sol, s.final_sol, s.fees_sol, s.pnl_sol, s.sol_pct, s.path
+      FROM trades t LEFT JOIN native.settlements s ON t.position=s.position AND t.pool=s.pool
+      AND t.deployed_at=s.deployed_at AND t.recorded_at=s.recorded_at AND t.pnl_usd=s.pnl_usd
+      AND t.settlement_status='authoritative' AND t.settlement_source='meteora_closed_api'
+      AND json_extract(t.raw_json,'$.initial_value_usd')=s.initial_usd AND json_extract(t.raw_json,'$.fees_earned_usd')=s.fee_usd`);
     this.ensureFresh();
   }
 
@@ -145,30 +157,49 @@ export class TradeReadModel {
     // of the selected day. Appending an upper sentinel makes the filter mean
     // what the date input implies.
     if (input.to) { clauses.push("recorded_at <= @to"); params.to = /^\d{4}-\d{2}-\d{2}$/.test(input.to) ? `${input.to}T23:59:59.999Z` : input.to; }
-    if (input.minPnl !== undefined) { clauses.push("pnl_pct >= @minPnl"); params.minPnl = input.minPnl; }
-    if (input.maxPnl !== undefined) { clauses.push("pnl_pct <= @maxPnl"); params.maxPnl = input.maxPnl; }
+    const pctField = input.currency==='SOL' ? 'sol_pct' : 'pnl_pct';
+    if (input.minPnl !== undefined) { clauses.push(`${pctField} >= @minPnl`); params.minPnl = input.minPnl; }
+    if (input.maxPnl !== undefined) { clauses.push(`${pctField} <= @maxPnl`); params.maxPnl = input.maxPnl; }
     const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
     const allowedSort = ["recorded_at", "pnl_pct", "pnl_usd", "pair"] as const;
     const sort = allowedSort.includes(input.sort as typeof allowedSort[number]) ? input.sort! : "recorded_at";
     const order = input.order === "asc" ? "asc" : "desc";
     const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
     const offset = Math.max(input.offset ?? 0, 0);
-    const rows = this.db.prepare(`SELECT raw_json FROM trades${where} ORDER BY ${sort} ${order} LIMIT @limit OFFSET @offset`).all({ ...params, limit, offset }) as { raw_json: string }[];
-    const total = (this.db.prepare(`SELECT count(*) AS count FROM trades${where}`).get(params) as { count: number }).count;
-    return { items: rows.map((row) => JSON.parse(row.raw_json)), total, limit, offset };
+    const sortKey = sort==='pnl_pct' ? pctField : sort==='pnl_usd' && input.currency==='SOL' ? 'pnl_sol' : sort;
+    const rows = this.db.prepare(`SELECT raw_json, json_file, pnl_sol, sol_pct, fees_sol, path FROM ledger${where}
+      ORDER BY ${sortKey} ${order} NULLS LAST, position LIMIT @limit OFFSET @offset`).all({ ...params, limit, offset }) as LedgerRow[];
+    const total = (this.db.prepare(`SELECT count(*) AS count FROM ledger${where}`).get(params) as { count: number }).count;
+    const items = rows.map(row => {
+      if (!input.currency) return JSON.parse(row.raw_json);
+      const item = displayRow(row,input.currency);
+      // Close reasons contain the original trigger percentages. A change of
+      // reporting currency must never relabel them, including on historical rows.
+      if (item.outcome_code === 'TRAILING_TP') {
+        const record = this.readRecord(row.json_file);
+        if (record?.position === item.position && record?.close?.recorded_at === item.recorded_at) {
+          item.trigger_pnl_currency = record.close.trigger_pnl_currency ?? null;
+        }
+      }
+      return item;
+    });
+    return { items, total, limit, offset };
   }
 
-  detail(position: string): unknown | null {
-    this.ensureFresh();
-    const row = this.db.prepare("SELECT raw_json, json_file FROM trades WHERE position = ?").get(position) as { raw_json: string; json_file: string } | undefined;
-    if (!row) return null;
-    const summary = JSON.parse(row.raw_json);
+  private readRecord(relative: string) {
     try {
-      const file = resolveInside(path.join(this.meridianRoot, "trade-history"), row.json_file);
-      return { summary, record: JSON.parse(fs.readFileSync(file, "utf8")) };
-    } catch {
-      return { summary, record: null };
-    }
+      const file = resolveInside(path.join(this.meridianRoot, 'trade-history'), relative);
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch { return null; }
+  }
+
+  detail(position: string, currency?:Currency): unknown | null {
+    this.ensureFresh();
+    const row = this.db.prepare("SELECT raw_json, json_file, pnl_sol, sol_pct, initial_sol, final_sol, fees_sol, path FROM ledger WHERE position = ?").get(position) as (LedgerRow & {initial_sol:number|null;final_sol:number|null}) | undefined;
+    if (!row) return null;
+    const summary = currency ? {...displayRow(row,currency), initial_sol:row.initial_sol, final_sol:row.final_sol,
+      observed_path: row.path ? JSON.parse(row.path)[currency] : null} : JSON.parse(row.raw_json);
+    return { summary, record: this.readRecord(row.json_file) };
   }
 
   /** Snapshot enrichment never rebuilds SQLite or checks index freshness per row. */
@@ -203,6 +234,45 @@ export class TradeReadModel {
       sum(CASE WHEN pnl_pct > 0 THEN 1 ELSE 0 END) AS wins,
       round(avg(pnl_pct), 4) AS avg_pnl_pct, round(sum(pnl_usd), 4) AS total_pnl_usd,
       min(recorded_at) AS first_trade_at, max(recorded_at) AS last_trade_at FROM trades`).get() as Record<string, unknown>;
+  }
+
+  // A missing native settlement is never a flat trade or a loss. Keep the full
+  // trade count visible separately from the population used for each statistic.
+  nativeReport(period = '') {
+    this.ensureFresh();
+    const rows = this.db.prepare(`SELECT pair,position,recorded_at,outcome_code,snapshot_status,pnl_sol,sol_pct,
+      strftime('%Y-%m-%d',recorded_at,@offset) AS date FROM ledger
+      WHERE strftime('%Y-%m-%d',recorded_at,@offset) LIKE @period ORDER BY recorded_at DESC`)
+      .all({offset:WIB_MODIFIER,period:`${period}%`}) as Array<{pair:string;position:string;recorded_at:string;date:string;outcome_code:string;snapshot_status:string;pnl_sol:number|null;sol_pct:number|null}>;
+    const groups=new Map<string,typeof rows>();
+    const outcomes:Record<string,number>={};
+    let snapshots=0;
+    for (const row of rows) {
+      if (!groups.has(row.date)) groups.set(row.date,[]);
+      groups.get(row.date)!.push(row);
+      if (row.pnl_sol===null) continue;
+      const code=row.outcome_code??'UNKNOWN';
+      outcomes[code]=(outcomes[code]??0)+1;
+      if (row.snapshot_status==='available') snapshots++;
+    }
+    function summarize(items:typeof rows) {
+      let pnl=0,pct=0,wins=0,losses=0,trades=0;
+      for (const r of items) {
+        if (r.pnl_sol===null || r.sol_pct===null) continue;
+        trades++; pnl+=r.pnl_sol; pct+=r.sol_pct;
+        if (r.pnl_sol>0) wins++; else if (r.pnl_sol<0) losses++;
+      }
+      return {trades,missing:items.length-trades,wins,losses,pnl_sol:trades?pnl:null,pnl_pct_avg:trades?pct/trades:null};
+    }
+    const totals=summarize(rows);
+    const base={currency:'SOL',timezone:WIB_LABEL,offset_minutes:WIB_OFFSET_MINUTES};
+    if (period.length===10) return {...base,date:period,summary:totals,total:rows.length,items:rows.map(r=>({...r,pnl_pct:r.sol_pct}))};
+    const days=[...groups].reverse().map(([date,items])=>({date,...summarize(items)}));
+    if (period) return {...base,month:period,days,totals:{...totals,active_days:days.filter(d=>d.trades).length}};
+    let cumulative=0;
+    return {...base,...totals,total:totals.trades,net_pnl_sol:totals.pnl_sol,avg_pnl_pct:totals.pnl_pct_avg,
+      win_rate:totals.trades?100*totals.wins/totals.trades:null,snapshot_coverage_pct:totals.trades?100*snapshots/totals.trades:null,
+      outcomes,series:days.filter(d=>d.trades).map(d=>({...d,cumulative_pnl_sol:cumulative+=d.pnl_sol!}))};
   }
 
   performance(): PerformanceSummary {
@@ -281,4 +351,13 @@ export class TradeReadModel {
   }
 
   close(): void { this.db.close(); }
+}
+
+type LedgerRow = {raw_json:string;json_file:string;pnl_sol:number|null;sol_pct:number|null;fees_sol:number|null;path:string|null};
+function displayRow(row:LedgerRow,currency:Currency) {
+  const t=JSON.parse(row.raw_json);
+  const path=row.path ? JSON.parse(row.path)[currency] : null;
+  const sol=currency==='SOL';
+  return {...t,currency,result:sol?row.pnl_sol:t.pnl_usd,result_pct:sol?row.sol_pct:t.pnl_pct,
+    fees:sol?row.fees_sol:t.fees_earned_usd,observed_peak:path?.peak??null,observed_lowest:path?.lowest??null};
 }

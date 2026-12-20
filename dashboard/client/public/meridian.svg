@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Meridian</title>
+  <rect width="64" height="64" rx="16" fill="#dc896a"/>
+  <path fill="#201b18" d="M7 50 17 15h4l11 19 11-19h4l10 35h-9l-5-20-11 18-11-18-5 20Z"/>
+  <path fill="#fff8e8" d="M32 5c1.4 7.5 2.5 9 9 11-6.5 2-7.6 3.5-9 11-1.4-7.5-2.5-9-9-11 6.5-2 7.6-3.5 9-11Z"/>
+</svg>

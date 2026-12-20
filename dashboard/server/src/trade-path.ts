@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { snapshotLines } from './snapshot-stream.js';
+import { rejectedValuation, snapshotLines } from './snapshot-stream.js';
 import { resolveInside } from "./security.js";
 
 /**
@@ -50,7 +50,7 @@ async function scanFile(file: string, position: string, from: number, to: number
     try { row = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
     if (row.type !== "pnl_tick" || row.position !== position) continue;
     // The agent flags feed failures itself; a -100% reading is not a real loss.
-    if (row.pnl_pct_suspicious === true || row.deposits_missing || row.price_missing || row.pnl_fallback) { counters.rejected++; continue; }
+    if (row.pnl_pct_suspicious === true || row.deposits_missing || row.price_missing || row.pnl_fallback || rejectedValuation(row)) { counters.rejected++; continue; }
     const at = iso(row.source_observed_at ?? row.timestamp);
     if (!Number.isFinite(at) || at < from || at > to) continue;
     const pct = row.pnl_pct == null ? NaN : Number(row.pnl_pct);
