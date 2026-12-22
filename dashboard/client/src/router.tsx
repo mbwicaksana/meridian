@@ -1,7 +1,6 @@
 import { createRootRoute, createRoute, createRouter } from "@tanstack/react-router";
 import { AppShell } from "./components";
 import { CliPage, CollectionPage, collectionDefinitions, OverviewPage, PerformancePage, PositionsPage, TradesPage } from "./pages";
-import { JupiterJourney } from './JupiterJourney';
 import { WalletCalendar } from "./WalletCalendar";
 import { PostCloseListPage } from "./PostCloseList";
 
@@ -14,7 +13,6 @@ const routeTree = rootRoute.addChildren([
   createRoute({ getParentRoute: () => rootRoute, path: "/trades", component: TradesPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/performance", component: PerformancePage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/wallet-calendar", component: WalletCalendar }),
-  createRoute({ getParentRoute: () => rootRoute, path: "/jupiter", component: JupiterJourney }),
   createRoute({ getParentRoute: () => rootRoute, path: "/cli", component: CliPage }),
   createRoute({ getParentRoute: () => rootRoute, path: "/errors", component: () => <CollectionPage definition={collectionDefinitions.errors} /> }),
 ]);

@@ -107,3 +107,42 @@ observation and requires the balances and fees to reconcile with the deposit.
 - Screening currently exposes durable screener decisions. Meridian does not yet persist every rejected candidate as a normalized event.
 - Error history is derived from structured daily agent log lines.
 - Live CLI is a redacted log stream, not a tmux terminal, raw scrollback, or an interactive shell.
+
+### Post-close Analysis
+
+`/post-close` lists closed Stop Loss, Recovery Guard and Stagnation records.
+The dashboard server checks the trade records on startup and every 30 seconds,
+independently of browser sessions. Newest closes take priority between jobs.
+It backfills missing histories, updates an open observation window every ten
+minutes, and checks again at close + 2h. If coverage is still incomplete, the
+next three attempts are spaced by 15 minutes, 1 hour and 6 hours. Restarting
+resumes from the saved windows and retry times in `dashboard/data/post-close/`.
+
+**Fetch all candles** checks every eligible trade regardless of pagination or
+filter. It skips complete histories and retries partial or unavailable data,
+including histories that exhausted automatic retries. Opening a chart reads
+the local cache; **Fetch now** or **Refresh history** requests one trade. One
+shared queue limits outbound calls to 10/minute and slows down on HTTP 429.
+The progress bar measures complete histories, separately from jobs processed.
+
+The replay uses GeckoTerminal 1m pool OHLCV quoted in SOL and verified mint
+decimals. Only candles ending by the cutoff are included. Extra provider
+context can expose empty intervals but cannot extend a chart beyond close +
+2h. Zero-volume intervals count towards coverage, not post-exit lows or range
+returns. Missing minutes remain gaps. Bin estimates are not LP settlements.
+
+The default chart and post-exit metrics exclude isolated price anomalies. A
+wick must extend at least 10× beyond both open and close. A suspect close must
+be at least 10× away from the open and both adjacent traded closes, which must
+agree within a factor of two and be no more than 15 minutes away on either
+side. At the first traded minute the open supplies the earlier reference.
+An extreme last close or a sustained decline is not an isolated reversal.
+The same anomalous close can propagate into zero-volume minutes and the next
+traded candle's open. Only affected fields are withheld; gaps are not filled.
+
+For finished windows, the server compares suspect values to completed 5m
+Meteora OHLCV for the same pool. Values inside the reported low–high range
+with a factor-of-two tolerance are retained. Missing confirmation leaves the
+local anomaly flag in effect. **Show raw prices** restores the original values
+and derived metrics. The chart explains each flag separately from data
+coverage. This retrospective check does not participate in entry or exit logic.

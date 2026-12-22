@@ -18,7 +18,6 @@ export const navigation = [
   { label: "Post-close Analysis", to: "/post-close", hint: "Historical bin movement after exit" },
   { label: "Performance", to: "/performance", hint: "Cumulative P&L curve and win rate" },
   { label: "Wallet Calendar", to: "/wallet-calendar", hint: "Daily zero-position SOL balance" },
-  { label: "Position Journey", to: "/jupiter", hint: "Jupiter snapshots from deployment to close" },
   { label: "Live CLI", to: "/cli", hint: "Real-time agent log stream" },
   { label: "Error history", to: "/errors", hint: "Failures and recovery evidence" },
 ] as const;
@@ -186,7 +185,7 @@ export interface ServerSort {
  * for views whose data is not paginated by the server.
  */
 export function DataTable({ rows, columns, onRowClick, empty, headerHints, caption, serverSort, clientSort = false, layout }: {
-  layout?: "positions" | "journeys" | "post-close" | "records";
+  layout?: "positions" | "post-close" | "records";
   rows: RecordValue[];
   columns: ColumnDef<RecordValue>[];
   onRowClick?: (row: RecordValue) => void;
