@@ -9,7 +9,7 @@
  */
 
 import fs from "fs";
-import { normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
+import { effectiveTrailingTrigger, normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
 import path from "path";
 import { fileURLToPath } from "url";
 import { log } from "./logger.js";
@@ -1359,6 +1359,8 @@ export function evaluateTrailingExitV215(position_address, observation, pnlConfi
     "trailing-v1", !!mgmtConfig?.trailingTakeProfit, Number(mgmtConfig?.trailingTriggerPct),
     getDynamicTrailingDrop(0, mgmtConfig), !!mgmtConfig?.solMode,
     pnlConfig?.source ?? "rpc", confirmTicks, sanityDiff,
+    ...(mgmtConfig?.ageBasedTrailing?.mode === 'live'
+      ? ['age', mgmtConfig.ageBasedTrailing.afterMinutes, mgmtConfig.ageBasedTrailing.triggerPct] : []),
   ]);
   if (pos.trailing_confirmation_policy_id !== policyId) {
     clearPendingTrailing(pos);
@@ -1368,19 +1370,28 @@ export function evaluateTrailingExitV215(position_address, observation, pnlConfi
     save(state);
   }
   if (!mgmtConfig?.trailingTakeProfit) return null;
+  const now = Date.now();
+  const observed = Date.parse(observation?.source_observed_at ?? observation?.observed_at);
+  const fresh = observed <= now && now - observed <= OBSERVATION_FRESHNESS_MS;
+  if (mgmtConfig.ageBasedTrailing?.mode === 'live' && (!fresh || observation?.pnl_fallback ||
+      observation?.scan_error || observation?.valuation_complete === false || !Number.isFinite(observation?.pnl_pct))) {
+    if (clearPendingTrailing(pos) === 'cleared') save(state);
+    return { action: null, blocked: true, reason: 'trailing_observation_unavailable', stage: 'trailing_drop' };
+  }
   if (!Number.isFinite(currentPnlPct)) return null;
 
   // Peak must have v2.1.15 authority
   if (pos.peak_authority_version !== PEAK_AUTHORITY_VERSION) return null;
 
   const peakPnlPct = Number(pos.peak_pnl_pct ?? 0);
-  if (!(peakPnlPct > 0)) return null;
+  if (!Number.isFinite(peakPnlPct) || !(peakPnlPct > 0)) return null;
 
-  // Activate trailing once trigger threshold is reached
-  if (mgmtConfig.trailingTakeProfit && !pos.trailing_active && peakPnlPct >= mgmtConfig.trailingTriggerPct) {
+  const trigger = effectiveTrailingTrigger(pos, mgmtConfig, observed);
+  // Re-evaluate the stored, verified peak on every tick, even without a new high.
+  if (!pos.trailing_active && peakPnlPct >= trigger) {
     pos.trailing_active = true;
     save(state);
-    log("state", `Position ${position_address} trailing TP activated (confirmed peak: ${peakPnlPct}%, authority: ${PEAK_AUTHORITY_VERSION})`);
+    log("state", `Position ${position_address} trailing TP activated (confirmed peak: ${peakPnlPct}%, trigger: ${trigger}%, authority: ${PEAK_AUTHORITY_VERSION})`);
   }
 
   if (!pos.trailing_active) return null;
@@ -1436,8 +1447,6 @@ export function evaluateTrailingExitV215(position_address, observation, pnlConfi
     if (pendingStateEffect === "cleared") save(state);
     return { action: null, blocked: true, reason: "observation_identity_unavailable", audit: crossSource, stage: "trailing_drop", pending_state_effect: pendingStateEffect };
   }
-  const now = Date.now();
-
   // Check freshness window
   if (pos.pending_trailing_started_at != null) {
     const elapsed = now - new Date(pos.pending_trailing_started_at).getTime();
@@ -2091,11 +2100,15 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
 
   let changed = false;
 
-  // Activate trailing TP once trigger threshold is reached
-  if (mgmtConfig.trailingTakeProfit && !pos.trailing_active && (pos.peak_pnl_pct ?? 0) >= mgmtConfig.trailingTriggerPct) {
+  const observed = Date.parse(positionData.source_observed_at ?? positionData.observed_at);
+  const now = Date.now();
+  const trigger = effectiveTrailingTrigger(pos, mgmtConfig,
+    observed <= now && now - observed <= OBSERVATION_FRESHNESS_MS ? observed : NaN);
+  if (mgmtConfig.trailingTakeProfit && !pos.trailing_active && !pos.close_intent_active && pos.peak_authority_version === PEAK_AUTHORITY_VERSION &&
+      Number.isFinite(pos.peak_pnl_pct) && pos.peak_pnl_pct >= trigger) {
     pos.trailing_active = true;
     changed = true;
-    log("state", `Position ${position_address} trailing TP activated (confirmed peak: ${pos.peak_pnl_pct}%)`);
+    log("state", `Position ${position_address} trailing TP activated (confirmed peak: ${pos.peak_pnl_pct}%, trigger: ${trigger}%)`);
   }
 
   if (pos.trailing_active) {

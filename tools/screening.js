@@ -9,7 +9,7 @@ import { load as loadPoolMemory } from "../pool-memory.js";
 import { confirmIndicatorPreset } from "./chart-indicators.js";
 import { assertGmgnAvailable, discoverGmgnPools, gmgnFetch } from "./gmgn.js";
 import { checkVolumeEntry } from '../volume-shadow.js';
-import { checkGuards } from '../guard-evidence.js';
+import { checkGuards, screenYoungEntry, createScreenExposureReader } from '../guard-evidence.js';
 
 const DATAPI_JUP = "https://datapi.jup.ag/v1";
 
@@ -830,11 +830,11 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
 
   // Exclude pools where the wallet already has an open position
   const { getMyPositions } = await import("./dlmm.js");
-  const { positions } = await read("positions", () => getMyPositions());
+  const { positions, wallet } = await read("positions", () => getMyPositions());
   const occupiedPools = new Set(positions.map((p) => p.pool));
   const occupiedMints = new Set(positions.map((p) => p.base_mint).filter(Boolean));
   const minTvl = source === "gmgn"
-    ? Number(config.gmgn.minTvl ?? config.screening.minTvl ?? 0)
+    ? Math.max(config.gmgn.minTvl ?? 0, config.screening.minTvl ?? 0)
     : Number(config.screening.minTvl ?? 0);
   const maxTvl = config.screening.maxTvl == null ? null : Number(config.screening.maxTvl);
   const minFeeActiveTvlRatio = Number(config.screening.minFeeActiveTvlRatio ?? 0);
@@ -842,12 +842,6 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
 
   const ordered = pools
     .filter((p) => {
-      const block = poolEntryBlock(p, config.screening);
-      if (block) {
-        log("screening", `[${block.block_code}] ${p.pool}: ${block.reason}`);
-        pushFilteredReason(filteredOut, p, block.reason, 6);
-        return false;
-      }
       const entryRejection = entryQualityRejection({ volume: p.volume_window ?? p.volume, organic: p.organic_score ?? p.base?.organic_score }, config.screening)
         || readStopLossCooldown(p.base?.mint, config.screening.stopLossCooldownMinutes);
       if (entryRejection) {
@@ -882,10 +876,15 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
         pushFilteredReason(filteredOut, p, `volatility ${Number(p.volatility).toFixed(2)} < min ${cfgMinVolatility} (dead pool)`, 6);
         return false;
       }
+      const maxVolatility = Number(config.screening.maxVolatility);
+      if (maxVolatility > 0 && Number(p.volatility) > maxVolatility) {
+        pushFilteredReason(filteredOut, p, `volatility ${p.volatility} > max ${maxVolatility}`, 6);
+        return false;
+      }
       const binStep = Number(p.bin_step);
       const cfgMinBinStep = Number(config.screening.minBinStep ?? 0);
       const cfgMaxBinStep = Number(config.screening.maxBinStep ?? Infinity);
-      if (Number.isFinite(binStep) && cfgMinBinStep > 0 && binStep < cfgMinBinStep) {
+      if (cfgMinBinStep > 0 && (!Number.isFinite(binStep) || binStep < cfgMinBinStep)) {
         pushFilteredReason(filteredOut, p, `bin_step ${binStep} < min ${cfgMinBinStep}`, 6);
         return false;
       }
@@ -909,14 +908,28 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
         pushFilteredReason(filteredOut, p, cooldownReason, 6);
         return false;
       }
+      const block = poolEntryBlock(p, config.screening);
+      if (block) {
+        log("screening", `[${block.block_code}] ${p.pool}: ${block.reason}`);
+        pushFilteredReason(filteredOut, p, block.reason, 6);
+        return false;
+      }
       return true;
     })
     .sort(compareCandidates);
 
   const eligible = [];
+  const exposureReader = createScreenExposureReader(wallet);
   for (const p of ordered) {
     if (eligible.length >= limit) break;
-    const guards = await checkGuards(p, config.screening, {stage:'screening',signal,log});
+    const young = screenYoungEntry(p,config.screening.youngLowMarketCapGuard,wallet,log,Date.now(),exposureReader,
+      config.screening.youngRepeatExposureCap);
+    if (young?.block) {
+      pushFilteredReason(filteredOut,p,young.block.reason,6);
+      continue;
+    }
+    const guards = await checkGuards(p, config.screening, {stage:'screening',signal,log,
+      gmgnRequest:gmgnFetch,expectedEpoch:discovery.cooldown_epoch});
     checkCurrent();
     if (guards?.block) {
       pushFilteredReason(filteredOut, p, guards.block.reason, 6);
@@ -944,7 +957,8 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       p.volume_observation = check.observed;
     }
     // A previous enrichment must not grant risk authority in a later cycle.
-    eligible.push({ ...p, ...(guards && {guard_observation:guards.observed}), risk_checked: false, risk_coverage: 'unavailable', is_rugpull: null, is_wash: null });
+    eligible.push({ ...p, ...((guards || young) && {guard_observation:{...guards?.observed,...young?.observed}}), risk_checked: false,
+      risk_coverage: config.screening.okxFilterEnabled === false ? 'disabled' : 'unavailable', is_rugpull: null, is_wash: null });
   }
 
   if (config.screening.avoidPvpSymbols && eligible.length > 0) {
@@ -966,7 +980,7 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
   }
 
   // Optional paid enrichments never substitute for the independent risk check.
-  if (eligible.length > 0) {
+  if (eligible.length > 0 && config.screening.okxFilterEnabled !== false) {
     const { getAdvancedInfo, getPriceInfo, getClusterList, getRiskFlags } = await import("./okx.js");
     checkCurrent();
     const okxResults = await Promise.allSettled(
@@ -1028,6 +1042,10 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
         eligible[i].top_cluster_hold_pct = clusters[0]?.holding_pct ?? null;
       }
     }
+  }
+
+  // ATH and the deployer blocklist remain independent of OKX availability.
+  if (eligible.length > 0) {
     eligible.splice(0, eligible.length, ...eligible.filter((p) => {
       const block = tokenEntryBlock(config.screening, config.gmgn, p.price_vs_ath_pct, p);
       if (!block) return true;
@@ -1036,18 +1054,18 @@ async function evaluateTopCandidates({ limit, consumer, forceFresh, signal, dead
       return false;
     }));
 
-    // Drop any pools whose creator is on the dev blocklist (caught via advanced-info)
+    // Recheck the creator after optional enrichment.
     const before = eligible.length;
     const filtered = eligible.filter((p) => {
       if (p.dev && isDevBlocked(p.dev)) {
-        log("dev_blocklist", `Filtered blocked deployer (okx) ${p.dev.slice(0, 8)} token ${p.base?.symbol}`);
+        log("dev_blocklist", `Filtered blocked deployer ${p.dev.slice(0, 8)} token ${p.base?.symbol}`);
         pushFilteredReason(filteredOut, p, "blocked deployer", 7);
         return false;
       }
       return true;
     });
     eligible.splice(0, eligible.length, ...filtered);
-    if (eligible.length < before) log("dev_blocklist", `Filtered ${before - eligible.length} pool(s) via OKX creator check`);
+    if (eligible.length < before) log("dev_blocklist", `Filtered ${before - eligible.length} pool(s) via creator check`);
   }
 
   if (config.indicators.enabled && eligible.length > 0) {
@@ -1189,8 +1207,11 @@ export function condensePool(p, timeframe) {
     // Token health
     holders: p.base_token_holders,
     mcap: round(p.token_x?.market_cap),
+    mint_market_cap_usd: numeric(p.token_x?.market_cap),
+    mint_market_cap_at: new Date().toISOString(),
     organic_score: ceilOrganicScore(p.token_x?.organic_score),
     token_age_hours: tokenAgeHours,
+    mint_created_at_ms: Number.isSafeInteger(p.token_x?.created_at) ? (p.token_x.created_at>1e12 ? p.token_x.created_at : p.token_x.created_at*1000) : null,
     ...(poolGuardsEnabled(config.screening) && timeframe === "30m" ? poolEntryMetrics(p, tokenAgeHours) : {}),
     dev: p.token_x?.dev || null,
 

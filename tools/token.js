@@ -1,3 +1,5 @@
+import { config } from "../config.js";
+
 const DATAPI_BASE = "https://datapi.jup.ag/v1";
 
 /**
@@ -61,7 +63,7 @@ export async function getTokenInfo({ query }) {
   }));
 
   // Enrich first result with OKX smart money + risk data (public endpoint, no key needed)
-  if (results[0]?.mint) {
+  if (results[0]?.mint && config.screening.okxFilterEnabled !== false) {
     const { getAdvancedInfo, getClusterList } = await import("./okx.js");
     const [adv, clusters] = await Promise.all([
       getAdvancedInfo(results[0].mint).catch(() => null),
@@ -127,11 +129,11 @@ export async function getTokenHolders({ mint, limit = 20 }) {
   const top10Pct = realHolders.slice(0, 10).reduce((s, h) => s + (Number(h.pct) || 0), 0);
 
   // ─── Bundle / Cluster Analysis (OKX) ─────────────────────────
-  const { getAdvancedInfo, getClusterList } = await import("./okx.js");
-  const [advancedData, clusterList] = await Promise.all([
-    getAdvancedInfo(mint).catch(() => null),
-    getClusterList(mint).catch(() => []),
-  ]);
+  let advancedData = null;
+  if (config.screening.okxFilterEnabled !== false) {
+    const { getAdvancedInfo } = await import("./okx.js");
+    advancedData = await getAdvancedInfo(mint).catch(() => null);
+  }
 
   // ─── Smart Wallet / KOL Cross-reference ──────────────────────
   // Use targeted holders endpoint — only returns matching wallets, no noise

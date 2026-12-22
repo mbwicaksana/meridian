@@ -5,7 +5,7 @@ import path from "node:path";
 import { createWalletSnapshots } from "../wallet-snapshots.js";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wallet-snapshot-test-"));
 const file = path.join(dir, "snapshots.json");
-let clock = Date.parse("2026-11-04T21:59:59+07:00"), calls = 0;
+let clock = Date.parse("2026-11-04T20:59:59+07:00"), calls = 0;
 let result = { status: "open_positions" };
 const options = { file, now: () => clock, observe: async () => { calls++; return result; } };
 try {
@@ -33,7 +33,7 @@ try {
   const morning = { date: '2026-12-18', status: 'captured', wallet: 'a', lamports: 1000000000,
     captured_at: '2026-12-17T19:00:30.000Z', previous_date: null };
   fs.writeFileSync(file, JSON.stringify({ version: 1, days: [morning] }));
-  clock = Date.parse('2026-12-18T14:59:59Z');
+  clock = Date.parse('2026-12-18T13:59:59Z');
   result = { status: 'ready', wallet: 'a', lamports: 1300000000 };
   await tick(); assert.deepEqual(JSON.parse(fs.readFileSync(file)).days, [morning]);
   clock += 1000; await tick();
@@ -47,6 +47,20 @@ try {
   clock = Date.parse('2026-12-20T23:59:59+07:00');
   await createWalletSnapshots({ ...options, observe: async () => { clock += 2000; return result; } })();
   await tick(); rows = JSON.parse(fs.readFileSync(file)).days;
-  assert.equal(rows.length, 4); assert.equal(rows.at(-1).status, 'missed');
+  assert.equal(rows.length, 4); assert.equal(rows.at(-1).status, 'captured');
+  assert.equal(rows.at(-1).report_date,'2026-12-20');assert.equal(rows.at(-1).date,'2026-12-21');
+  clock = Date.parse('2026-12-21T21:00:00+07:00');result={status:'open_positions'};await tick();
+  clock = Date.parse('2026-12-21T23:55:00+07:00');await tick();
+  const attempts=calls;
+  tick=createWalletSnapshots(options);
+  clock = Date.parse('2026-12-22T00:04:59+07:00');await tick();assert.equal(calls,attempts);
+  clock+=1000;result={status:'unavailable'};await tick();assert.equal(calls,attempts+1);
+  clock+=600000;result={status:'ready',wallet:'a',lamports:1600000000};await tick();
+  rows=JSON.parse(fs.readFileSync(file)).days;
+  assert.equal(rows.length,5);assert.equal(rows.at(-1).report_date,'2026-12-21');
+  assert.equal(rows.at(-1).date,'2026-12-22');assert.equal(rows.at(-1).delta_lamports,100000000);
+  assert.equal(rows.at(-1).previous_captured_at,rows.at(-2).captured_at);
+  await tick();assert.equal(calls,attempts+2);
+  clock=Date.parse('2026-12-22T21:00:00+07:00');await tick();assert.equal(calls,attempts+3);
   console.log("Wallet snapshots: schedule, retry persistence, baseline, delta, gaps, wallet identity and invalid balance passed");
 } finally { fs.rmSync(dir, { recursive: true, force: true }); }

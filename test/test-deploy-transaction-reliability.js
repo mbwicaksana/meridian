@@ -263,3 +263,14 @@ test("expired-unlanded evidence allows only strict finalized absence", () => {
   assert.equal(classifyExpiredUnlandedDeployEvidence(evidence({ evidenceObservedAt: "invalid" })).retry, false);
   assert.equal(classifyExpiredUnlandedDeployEvidence(evidence({ walletScan: { ...evidence().walletScan, positions: undefined } })).retry, false);
 });
+
+test('a replacement must still fit a slot and have no conflicting pool or mint after expiry',()=>{
+  const other={position:'new',pool:'other-pool',base_mint:'other-mint'};
+  const retry=(pos,remainingCapacity=2)=>classifyExpiredUnlandedDeployEvidence(evidence({remainingCapacity,
+    walletScan:{...evidence().walletScan,total_positions:1,positions:[pos]}})).retry;
+  assert.equal(retry(other),true);
+  assert.equal(retry(other,1),false);
+  for (const patch of [{position:'position-a'},{pool:'pool-a'},{base_mint:'mint-a'},{base_mint:null}]) {
+    assert.equal(retry({...other,...patch}),false);
+  }
+});

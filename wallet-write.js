@@ -3,6 +3,7 @@
 export function createWalletWriter() {
   let active = null;
   let emergencyUntil = 0;
+  let entries = new AbortController();
   const closing = new Map();
   const waiting = [];
   let stopped = false;
@@ -13,11 +14,17 @@ export function createWalletWriter() {
     next?.resume();
   }
   return {
-    stop() { stopped = true; },
+    stop() { stopped = true; entries.abort(); },
     get busy() { return active !== null || closing.size !== 0; },
     get canClose() { return active === null; },
     get emergency() { return Date.now() < emergencyUntil; },
-    prioritizeStop() { emergencyUntil = Date.now() + 6_000; },
+    // Only unsigned entry reads subscribe. Never interrupt a submitted write
+    // or its reconciliation, even if a stop is waiting for the wallet.
+    get entrySignal() {
+      if (entries.signal.aborted && !stopped && !this.emergency) entries = new AbortController();
+      return entries.signal;
+    },
+    prioritizeStop() { emergencyUntil = Date.now() + 6_000; entries.abort(); },
     closing(position) { return closing.has(position); },
     // Only after all withdrawal signatures are confirmed. While this owner
     // reads settlement, another position may exit. Its swap must reacquire

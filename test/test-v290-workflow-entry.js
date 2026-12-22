@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { createGmgnAdmission, parseGmgnCooldown } from "../gmgn-admission.js";
 import { candidateFixture, EPOCH } from "./v290-candidate-fixture.js";
 import { formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred } from "../gmgn-screening-status.js";
-import { normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence } from "../deploy-sizing.js";
+import { normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence, recomputeFinalBaseMintAgePolicy } from "../deploy-sizing.js";
 import { evaluateStopLossClosePreflight } from "../tools/executor.js";
 import * as entryPolicy from "../pool-entry-policy.js";
 import * as guardEvidence from '../guard-evidence.js';
@@ -55,7 +55,7 @@ function ageFixture(fetchImpl, source = "gmgn", detail = null, gmgnFetch = () =>
   const config = { screening: { source, timeframe: "5m" } };
   const resolve = vm.runInNewContext(dlmmSource.slice(start, end).replace("export ", "") + "\nresolveFreshTokenAgeEvidence", {
     config, Date, Error, formatGmgnScreeningStatus, gmgnDeferredStatus, isGmgnDeferred, ...entryPolicy, ...volumes, guardsActive, ...guardEvidence, log() {},
-    AbortSignal, ...entryRisk, getRiskFlags: async(_mint,_chain,options)=>{assert.ok(options.fresh);return config.mockRisk;},
+    AbortSignal, ...entryRisk, getRiskFlags: async(_mint,_chain,options)=>{config.riskReads=(config.riskReads??0)+1;assert.ok(options.fresh);return config.mockRisk;},
     normalizeMeteoraTokenAgeEvidence, reconcileTokenAgeEvidence, gmgnFetch,
     fetchFreshGmgnTokenAgeEvidence: async (baseMint, value) => { options = value; return fetchImpl(baseMint, value); },
     getPoolDetail: async ({timeframe}) => {
@@ -85,6 +85,28 @@ test('fresh pre-sign enforces risk even with all volume and pool guards disabled
   ratio=null;assert.equal((await f.run()).block_code,'ath_unavailable');
 });
 
+test('fresh mint cap crossing below the first-entry boundary prevents signing a previously eligible quote',async()=>{
+  const created=Date.now()-7*3600000;
+  let cap=225000;
+  const f=ageFixture(async()=>{
+    const receivedAt=new Date().toISOString();
+    return {responseMint:mint,receivedAt,marketCap:cap,botDegenPct:45,evidence:normalizeMeteoraTokenAgeEvidence(
+      {token_x:{address:mint,created_at:created}},{expectedBaseMint:mint,requestedAt:receivedAt,receivedAt})};
+  });
+  const {youngLowMarketCapGuard}=guardSettings({youngLowMarketCapGuard:{mode:'live'}});
+  Object.assign(f.config.screening,{okxFilterEnabled:false,youngLowMarketCapGuard});
+  const refresh=async prev=>{
+    const {evidence,marketCapEvidence}=await f.resolve({poolAddress:'pool',baseMint:mint,meteoraTokenMint:mint});
+    assert.equal(marketCapEvidence.botDegenPct,45);
+    return recomputeFinalBaseMintAgePolicy({status:'wallet_calendar_allocation',canonical_amount_sol:10,available_limit_sol:10},
+      {activeWallet:'wallet',baseMint:mint,confirmedExposureCount:0,exposureLedgerRevision:3,tokenAgeEvidence:evidence,
+        authorizedAt:new Date().toISOString(),deployAmountSol:.3,marketCapEvidence,youngLowMarketCapGuard},prev).policy;
+  };
+  const first=await refresh();assert.equal(first.adjusted_amount_sol,5);
+  cap=224999.99;assert.equal((await refresh(first)).block_code,'youngLowMarketCapGuard');
+  cap=null;assert.equal((await refresh(first)).block_code,'young_entry_unavailable');
+});
+
 test('pre-sign fresh fee and organic score can invalidate an otherwise passing entry',async()=>{
   const detail={pool_address:'pool',token_x:{address:mint,organic_score:68,created_at:Date.now()-100*3600000},fee_pct:2,active_tvl:3000,volume:1000,fee_active_tvl_ratio:.49};
   const f=ageFixture(async()=>({responseMint:mint,bundlerPct:25,receivedAt:new Date().toISOString(),
@@ -94,6 +116,36 @@ test('pre-sign fresh fee and organic score can invalidate an otherwise passing e
   assert.equal((await run()).block_code,'weakFeeOrganicGuard');
   detail.fee_active_tvl_ratio=.5;
   assert.equal((await run()).guardEvidence.guard_weak_organic_hit,false);
+});
+
+test('OKX off skips the pre-sign request while missing or excessive GMGN ATH still blocks',async()=>{
+  let ratio=85;
+  const f=ageFixture(async()=>({responseMint:mint,receivedAt:new Date().toISOString(),priceVsAthPct:ratio,
+    evidence:normalizeMeteoraTokenAgeEvidence({token_x:{address:mint,created_at:now-24*3600000}},
+      {expectedBaseMint:mint,requestedAt:new Date().toISOString(),receivedAt:new Date().toISOString()})}));
+  Object.assign(f.config.screening,{okxFilterEnabled:false,requireOkxRiskCheck:true,blockOkxRugpull:true});
+  f.config.gmgn={athFilterPct:-15};
+  f.config.mockRisk={risk_checked:true,is_rugpull:true,is_wash:true};
+  const pass=await f.run();
+  assert.equal(pass.status,'accepted');assert.equal(pass.entryRisk.risk,null);
+  ratio=90;assert.equal((await f.run()).block_code,'ath_exceeded');
+  ratio=null;assert.equal((await f.run()).block_code,'ath_unavailable');
+  assert.equal(f.config.riskReads??0,0);
+});
+
+test('a fresh Filter A hit with no valid candles defers funding but not an already-funded continuation',async()=>{
+  const detail={pool_address:'pool',token_x:{address:mint,organic_score:71,created_at:Date.now()-100*3600000},
+    fee_pct:1,active_tvl:20000,volume:1000,fee_active_tvl_ratio:.6};
+  const f=ageFixture(async()=>({responseMint:mint,bundlerPct:25,receivedAt:new Date().toISOString(),
+    evidence:normalizeMeteoraTokenAgeEvidence(detail,{expectedBaseMint:mint,requestedAt:new Date().toISOString(),receivedAt:new Date().toISOString()})}),'gmgn',detail);
+  Object.assign(f.config.screening,guardSettings({entryRiskGuard:{mode:'live'}}));
+  const run=checkEntry=>f.resolve({poolAddress:'pool',baseMint:mint,checkEntry});
+  const first=await run(true);
+  assert.equal(first.status,'blocked');assert.equal(first.block_code,'entry_price_unavailable');
+  f.config.screening.timeframe='30m';
+  assert.equal((await run(false)).status,'accepted');
+  detail.fee_pct=1.1;
+  assert.equal((await run(true)).status,'accepted');
 });
 
 test('live pre-sign uses fresh GMGN info and exact 30m volume, defers missing or stale data', async () => {
@@ -363,7 +415,7 @@ test("fresh deploy callback owns only its short entry guard and releases before 
   assert.equal(fixture.context._entryBusy, false);
 });
 
-async function realWorkflow(t, count, delay = 2500) {
+async function realWorkflow(t, count, delay = 2500, guardOverrides={}) {
   const data = candidateFixture(count, false, delay);
   const records = new Map(data.records.map(record => [record.mint, record]));
   const details = new Map(data.records.flatMap(record => record.details.map(detail => [detail.pool_address, detail])));
@@ -395,7 +447,7 @@ async function realWorkflow(t, count, delay = 2500) {
   const dependencies = {
     crypto: { createHash, randomUUID }, "node:url": { fileURLToPath }, dns: { setDefaultResultOrder() {} },
     "../pool-entry-policy.js": entryPolicy, "../entry-tightening.js": entryChecks,
-    '../guard-evidence.js': guardEvidence,
+    '../guard-evidence.js': {...guardEvidence,...guardOverrides},
     '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../organic-score.js": organicScore, "../indicator-evidence.js": indicatorEvidence,
@@ -472,6 +524,33 @@ test('same-mint discovery selects preferred and eligible pools before the shortl
   assert.ok(Number.isFinite(Date.parse(result.candidates[0].token_volume_rank_at)));
   for (const record of [old, expensive]) assert.ok(result.candidates.some(c => c.pool === record.pools[0].address));
   assert.ok(result.all_filtered.some(r => r.stage === 6 && /Filter B/.test(r.reason)));
+});
+
+test('pool selection skips ineligible candles, tries another pool on defer and never re-admits the deferred pool',async t=>{
+  const reads=[];
+  const h=await realWorkflow(t,4,0,{checkGuards:(candidate,s,options)=>guardEvidence.checkGuards(candidate,s,{
+    ...options,history:()=>null,now:EPOCH,readBars:async(pool,mint,now)=>{
+      reads.push([pool,options.stage]);return {pool,mint,end:Math.floor(now/60000)*60000,status:'timeout'};
+    }})});
+  Object.assign(h.config.screening,guardSettings({entryRiskGuard:{mode:'live'},weakFeeOrganicGuard:{mode:'live'}}),
+    {minFeeActiveTvlRatio:.4,matureTokenRiskGuardEnabled:true});
+  h.config.gmgn.indicatorFilter=false;
+  const [cheap,alternate,both,mature]=h.records.values();
+  for (const record of h.records.values()) {
+    record.info.stat.top_bundler_trader_percentage=.25;
+    for (const d of record.details) Object.assign(d.token_x,{address:record.mint,organic_score:75});
+  }
+  cheap.details[0].fee_active_tvl_ratio=.03;
+  cheap.details[1].fee_active_tvl_ratio=.49;cheap.details[1].token_x.organic_score=69;
+  alternate.pools[0].pool_config.base_fee_pct=2;
+  mature.token.creation_timestamp=EPOCH/1000-200*3600;
+  mature.details[0].volume=20000;mature.details[1].volatility=20;
+  const result=await h.api.getTopCandidates({limit:4,forceFresh:true});
+  assert.deepEqual(Array.from(result.candidates,p=>p.pool),[alternate.pools[0].address]);
+  assert.equal(reads.length,3);
+  assert.deepEqual(reads.map(([pool])=>pool).sort(),[alternate.pools[1].address,both.pools[0].address,both.pools[1].address].sort());
+  assert.ok(reads.every(([,stage])=>stage==='pool_selection'));
+  assert.ok(result.all_filtered.some(r=>r.stage===5 && /defer/.test(r.reason)));
 });
 
 test("missing GMGN risk evidence cannot enter workflow candidate authority", { timeout: 120000 }, async t => {

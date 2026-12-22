@@ -71,6 +71,28 @@ test("real persistence refuses corrupt registry and preserves it across mutation
   assert.equal(fs.readFileSync(statePath, "utf8"), "{torn registry");
 });
 
+test('age-tier config reload, restart, invalid edits and removal preserve exit authority',async()=>{
+  const ageBasedTrailing={mode:'live',afterMinutes:60,triggerPct:3};
+  reload({trailingTriggerPct:4,trailingTakeProfit:true,trailingDropPct:1,ageBasedTrailing,
+    youngRepeatExposureCap:{mode:'live',maxConfirmedExposures:10,tokenAgeHoursBelow:24}});
+  assert.deepEqual(config.management.ageBasedTrailing,ageBasedTrailing);
+  assert.equal(config.screening.youngRepeatExposureCap.maxConfirmedExposures,10);
+  seed({trailing_active:false,peak_pnl_pct:3.09,deployed_at:new Date(Date.now()-61*60000).toISOString()});
+  const sample=id=>observation(id,2.05,{source_observed_at:new Date().toISOString()});
+  assert.equal(state.evaluateTrailingExitV215('p',sample('1'),config.pnl,config.management).pending_count,1);
+  reload({ageBasedTrailing:{...ageBasedTrailing,triggerPct:2.99}});
+  const after=await import('../state.js?age-restart');
+  assert.equal(after.evaluateTrailingExitV215('p',sample('2'),config.pnl,config.management).pending_count,1);
+  reload({ageBasedTrailing:{...ageBasedTrailing,afterMinutes:0},stopLossPct:-15,emergencyPriceDropPct:-15});
+  assert.equal(config.management.ageBasedTrailing.triggerPct,2.99);
+  assert.equal(config.management.stopLossPct,-15);
+  assert.equal(after.evaluateTrailingExitV215('p',sample('3'),config.pnl,config.management).needs_confirmation,false);
+  reload({ageBasedTrailing:undefined,youngRepeatExposureCap:undefined});
+  assert.equal(config.management.ageBasedTrailing.mode,'off');
+  assert.equal(config.screening.youngRepeatExposureCap.mode,'off');
+  assert.equal(after.getTrackedPosition('p').close_intent_active,true);
+});
+
 test("real state sync preserves missing positions by default, then verifies closure/recovery", async () => {
   seed();
   const options = { walletAddress: "wallet", prepareCloseAccounting: () => ({ success: true }) };

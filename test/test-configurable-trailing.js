@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { getDynamicTrailingDrop, getTrailingStopFloorPct } from "../state.js";
-import { normalizeTrailingTiers } from "../trailing-tiers.js";
+import { ageBasedTrailingSettings, normalizeTrailingTiers } from "../trailing-tiers.js";
+assert.equal(ageBasedTrailingSettings().mode,'off');
+for (const invalid of [null, [], {mode:'automatic'}, {afterMinutes:0}, {afterMinutes:1.5}, {afterMinutes:'60'},
+  {triggerPct:0}, {triggerPct:'3'}, {mode:'live',triggerPct:5}, {mode:'live',triggerPct:2.4}, {afterMinute:60}]) {
+  assert.throws(()=>ageBasedTrailingSettings(invalid,4,2.5));
+}
 const settings = { trailingDropPct: 1, trailingDropTiers: [{ peakPct: 5, dropPct: 1 }, { peakPct: 10, dropPct: 1.5 }] };
 for (const [peak, gap] of [[4, 1], [4.99, 1], [5, 1], [9.99, 1], [10, 1.5], [20, 1.5]]) {
   assert.equal(getDynamicTrailingDrop(peak, settings), gap);

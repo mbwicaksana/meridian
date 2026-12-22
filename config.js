@@ -3,8 +3,9 @@ import { recoveryGuardConfig } from "./recovery-guard.js";
 import { closePriorityConfig } from './close-priority.js';
 import { ENTRY_DEFAULTS } from './pool-entry-policy.js';
 import { guardSettings } from './entry-guards.js';
+import { fixedSlotSettings } from './wallet-snapshots.js';
 import { volumePolicy } from './volume-shadow.js';
-import { normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
+import { ageBasedTrailingSettings, normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
 import path from "path";
 import { fileURLToPath } from "url";
 import {
@@ -218,10 +219,36 @@ function gmgnArray(key, legacyKey, fallback) {
   return fallback;
 }
 
+// An invalid edit must not silently lower the live trailing threshold or
+// interfere with stop-loss reloads. Keep the last valid activation schedule.
+let trailingConfigWarning = false;
+function readTrailingActivation(raw, current) {
+  if (raw.entryPolicyInvalid && current) return {trailingTriggerPct:current.trailingTriggerPct,ageBasedTrailing:current.ageBasedTrailing};
+  const initial = raw.trailingTriggerPct ?? current?.trailingTriggerPct ?? 3;
+  try {
+    const ageBasedTrailing = ageBasedTrailingSettings(raw.ageBasedTrailing, initial,
+      raw.stagnationExitEnabled === true ? raw.stagnationPeakPct ?? 1.5 : null);
+    trailingConfigWarning = false;
+    return { trailingTriggerPct: initial, ageBasedTrailing };
+  } catch (error) {
+    if (!trailingConfigWarning) log_config_error(`${error.message}; ${current ? 'keeping previous activation policy' : 'age tier disabled'}`);
+    trailingConfigWarning = true;
+    return { trailingTriggerPct: current?.trailingTriggerPct ?? initial,
+      ageBasedTrailing: current?.ageBasedTrailing ?? ageBasedTrailingSettings() };
+  }
+}
+
 // Reject invalid policy edits for new entries without stopping position management.
 export function entryPolicyConfig(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.entryPolicyInvalid) throw Error('Invalid entry settings');
-  const values = {};
+  if (raw.okxFilterEnabled !== undefined && typeof raw.okxFilterEnabled !== 'boolean') throw Error('Invalid okxFilterEnabled');
+  const values = { okxFilterEnabled: raw.okxFilterEnabled !== false, fixedSlotAllocation:fixedSlotSettings(raw.fixedSlotAllocation) };
+  if (values.fixedSlotAllocation.enabled && raw.activePositionTierSizingEnabled === true) throw Error('Conflicting deploy sizing modes');
+  if (values.fixedSlotAllocation.enabled) {
+    for (const k of ['maxDeployAmount','maxPositions','deployAmountSol','gasReserve']) {
+      if (raw[k] !== undefined && (!Number.isFinite(raw[k]) || (k==='gasReserve' ? raw[k]<0 : raw[k]<=0))) throw Error(`Invalid ${k}`);
+    }
+  }
   for (const key of ['matureTokenRiskGuardEnabled','highBaseFeeGuardEnabled','feeActiveTvlPriorityEnabled']) {
     if (raw[key] !== undefined && typeof raw[key] !== 'boolean') throw Error(`Invalid ${key}`);
     values[key] = raw[key] === true;
@@ -397,7 +424,7 @@ export const config = {
     positionSizePct:       u.positionSizePct       ?? 0.35,
     // Trailing take-profit
     trailingTakeProfit:    u.trailingTakeProfit    ?? true,
-    trailingTriggerPct:    u.trailingTriggerPct    ?? 3,    // activate trailing at X% PnL
+    ...readTrailingActivation(u),
     trailingDropPct:       u.trailingDropPct       ?? 1.5,  // close when drops X% from peak
     trailingDropTiers:     normalizeTrailingTiers(u.trailingDropTiers) ?? legacyTrailingTiers(u),
     // v2.2.7 Stagnation exit — close flat positions that never armed trailing
@@ -597,16 +624,18 @@ export function reloadManagementConfig() {
     config.volumeShadowRetry = fresh.volumeShadowRetry;
     r.activePositionTierSizingEnabled = fresh.activePositionTierSizingEnabled ?? false;
     r.maxPositions = fresh.maxPositions ?? 4;
+    if (fresh.maxDeployAmount !== undefined) r.maxDeployAmount = fresh.maxDeployAmount;
     const m = config.management;
     Object.assign(m, recoveryGuardConfig(fresh));
     m.adaptiveClosePriorityFee = closePriorityConfig(fresh.adaptiveClosePriorityFee, m.adaptiveClosePriorityFee);
     const stopLossValidation = validateStopLossConfig(fresh);
+    const activation = readTrailingActivation(fresh, m);
     const stagnationValidation = validateStagnationConfig({
       stagnationExitEnabled: fresh.stagnationExitEnabled ?? false,
       stagnationPeakPct: fresh.stagnationPeakPct ?? 1.5,
       stagnationMinAgeMinutes: fresh.stagnationMinAgeMinutes ?? 120,
       stagnationMaxAgeMinutes: fresh.stagnationMaxAgeMinutes ?? null,
-      trailingTriggerPct: fresh.trailingTriggerPct ?? m.trailingTriggerPct,
+      trailingTriggerPct: activation.trailingTriggerPct,
     });
     const values = {
       minClaimAmount: fresh.minClaimAmount,
@@ -631,7 +660,7 @@ export function reloadManagementConfig() {
       gasReserve: fresh.gasReserve,
       positionSizePct: fresh.positionSizePct,
       trailingTakeProfit: fresh.trailingTakeProfit,
-      trailingTriggerPct: fresh.trailingTriggerPct,
+      ...activation,
       trailingDropPct: fresh.trailingDropPct,
       trailingDropTiers: fresh.trailingDropTiers === undefined ? undefined
         : normalizeTrailingTiers(fresh.trailingDropTiers) ?? m.trailingDropTiers,

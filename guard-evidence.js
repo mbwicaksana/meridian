@@ -1,11 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { TRADE_HISTORY_PATH } from './trade-history.js';
-import { evaluateGuards, guardsActive } from './entry-guards.js';
+import { evaluateGuards, guardsActive, youngEntryDecision, youngExposureDecision } from './entry-guards.js';
+import { classifyBaseMintExposure } from './base-mint-exposures.js';
+export { createScreenExposureReader } from './base-mint-exposures.js';
 import { volumeActiveTvlPct } from './pool-entry-policy.js';
+import { walletWriter } from './wallet-write.js';
+import { readPoolBars } from './guard-candles.js';
+import { compareGuardPrices } from './guard-price-shadow.js';
 
-export const SOL_MINT = 'So11111111111111111111111111111111111111112';
-const address = s => typeof s === 'string' && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s);
+export { SOL_MINT, readPoolBars, measurePoolBars, createBarReader } from './guard-candles.js';
 const MINUTE = 60_000;
 
 // Keep only the most recent immutable close per pool. Invalidate on atomic
@@ -54,64 +58,84 @@ export function createPriorReader(root = TRADE_HISTORY_PATH) {
 }
 export const previousPoolClose = createPriorReader();
 
-export function measurePoolBars(payload, pool, mint, end) {
-  const unavailable = status => ({pool,mint,end,status});
-  const bars = payload?.data?.attributes?.ohlcv_list;
-  if (payload?.meta?.base?.address !== mint || payload.meta.quote?.address !== SOL_MINT) return unavailable('identity_mismatch');
-  if (!Array.isArray(bars) || !Number.isSafeInteger(end) || end % MINUTE !== 0) return unavailable('invalid_response');
-  const ordered = bars.filter(row => Array.isArray(row) && row[0]*1000 >= end-30*MINUTE && row[0]*1000 < end).sort((a,b)=>a[0]-b[0]);
-  if (ordered.length !== 30 || ordered.some((row,i) => row[0] !== end/1000-(30-i)*60 ||
-      ![row[1],row[2],row[3],row[4]].every(n=>Number.isFinite(n) && n>0) ||
-      row[3] > Math.min(row[1],row[4]) || row[2] < Math.max(row[1],row[4]) || !Number.isFinite(row[5]) || row[5]<0)) return unavailable('incomplete_window');
-  const open = ordered[0][1], close = ordered[29][4];
-  const volume = ordered.reduce((s,r)=>s+r[5],0), recent = ordered.slice(-5).reduce((s,r)=>s+r[5],0);
-  const priceChangePct = (close-open) * 100 / open;
-  if (![volume,recent,priceChangePct].every(Number.isFinite)) return unavailable('invalid_response');
-  return {pool,mint,end,status:'complete',open,close,priceChangePct,volume,recent,concentrationPct:volume>0 ? recent/volume*100 : null};
-}
-
-export function createBarReader(request = (...args)=>fetch(...args)) {
-  const cache = new Map();
-  let retryAfter = 0;
-  return async (pool,mint,now,signal) => {
-    const end = Math.floor(now/MINUTE)*MINUTE;
-    const key = `${pool}:${mint}:${end}`;
-    const unavailable = status => ({pool,mint,end,status});
-    if (!address(pool) || !address(mint)) return unavailable('invalid_identity');
-    if (cache.has(key)) return cache.get(key);
-    if (retryAfter > Date.now()) return unavailable('rate_limited');
-    try {
-      const timeout = AbortSignal.timeout(3500);
-      const response = await request(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/minute?aggregate=1&limit=30&currency=usd&token=base&before_timestamp=${end/1000-1}&include_empty_intervals=true`,
-        {signal:signal ? AbortSignal.any([signal,timeout]) : timeout, redirect:'error'});
-      if (!response.ok) {
-        if (response.status===429) retryAfter=Date.now()+Math.max(60,Number(response.headers?.get('retry-after'))||0)*1000;
-        await response.body?.cancel();
-        return unavailable(`http_${response.status}`);
-      }
-      const result = measurePoolBars(await response.json(),pool,mint,end);
-      if (result.status==='complete') {
-        if (cache.size>=80) cache.delete(cache.keys().next().value);
-        cache.set(key,result);
-      }
-      return result;
-    } catch { return unavailable('unavailable'); }
+// Cheap shortlist pruning only. Deployment re-reads both the exposure ledger
+// and mint-bound price/supply under the wallet lease, including replacements.
+export function screenYoungEntry(candidate,rule,wallet,log,now=Date.now(),classify=classifyBaseMintExposure,cap) {
+  if (!['live','shadow'].includes(rule?.mode) && !['live','shadow'].includes(cap?.mode)) return null;
+  const created=candidate.mint_created_at_ms;
+  const age=Number.isSafeInteger(created) && created>=Date.UTC(2020,0) && created<=now ? (now-created)/3600000 : null;
+  const marketCap=candidate.mint_market_cap_usd;
+  const at=Date.parse(candidate.mint_market_cap_at);
+  // Cached token info can be five minutes old. A stale or incomplete
+  // shortlist quote is not a veto; require fresh evidence at authorization.
+  const checkPrice=['live','shadow'].includes(rule?.mode) && marketCap>0 && at<=now && now-at<=60_000 &&
+    (age==null || age<rule.tokenAgeHoursBelow) && marketCap<rule.marketCapUsdBelow;
+  const checkCap=['live','shadow'].includes(cap?.mode) && (age==null || age<cap.tokenAgeHoursBelow);
+  if (!checkPrice && !checkCap) return null;
+  const mint=candidate.base?.mint;
+  let count=null;
+  try {
+    if (wallet && mint) {
+      const state=classify({wallet,baseMint:mint,create:false});
+      if (state?.migration_status==='complete') count=state.confirmed_exposure_count;
+    }
+  } catch { /* Never assume a repeat from unverifiable history. */ }
+  const result={observed:{},block:null};
+  const record=(guard,mode,decision)=>{
+    Object.assign(result.observed,decision.observed);
+    result.block ??= decision.block;
+    log?.('entry_guard',JSON.stringify({stage:'screening',pool:candidate.pool,mint,guard_checked_at:new Date(now).toISOString(),
+      guard,mode,decision:decision.block?.deferred?'defer':decision.block?.block_code ?? 'pass',...decision.observed}));
   };
+  if (checkCap) record('youngRepeatExposureCap',cap.mode,youngExposureDecision(cap,{count,age}));
+  if (checkPrice) record('youngLowMarketCapGuard',rule.mode,youngEntryDecision(rule,{count,age,marketCap,observedAt:candidate.mint_market_cap_at}));
+  return result;
 }
-export const readPoolBars = createBarReader();
 
-export async function checkGuards(candidate, settings, {stage, signal, log, history=previousPoolClose, readBars=readPoolBars, now=Date.now()} = {}) {
+// The frozen cutoff must still be the latest closed minute at signature time.
+// Never continue with an older window just because a retry crossed a minute.
+export function guardPriceCurrent(observed, settings, now) {
+  const risk = settings.entryRiskGuard;
+  if (risk?.mode !== 'live' || !risk.poolPriceDeteriorationGuard.enabled) return true;
+  if (!observed) return false;
+  if (observed.guard_base_hit !== true) return true;
+  return observed.guard_candle_status === 'complete' && observed.guard_candle_end === Math.floor(now/MINUTE)*MINUTE &&
+    observed.guard_deterioration_hit === false && observed.guard_acceleration_hit !== true;
+}
+
+export async function checkGuards(candidate, settings, {stage, signal, log, history=previousPoolClose, readBars=readPoolBars,
+  now=Date.now(), entrySignal=walletWriter.entrySignal, gmgnRequest, expectedEpoch, transport} = {}) {
   if (!guardsActive(settings)) return null;
   const input = {...candidate, mint:candidate.mint ?? candidate.base?.mint};
   const {pool,mint} = input;
   const prior = history(pool,mint,now);
   let result = evaluateGuards(input,settings,prior,null,now);
-  const risk = settings.entryRiskGuard;
-  if (risk.mode!=='off' && result.observed.guard_base_hit===true && risk.poolPriceDeteriorationGuard.enabled) {
-    const bars = await readBars(pool,mint,now,signal);
+  const risk = settings.entryRiskGuard, dip = risk.poolPriceDeteriorationGuard;
+  let bars;
+  if (result.observed.guard_price_required) {
+    const stop = signal ? AbortSignal.any([signal,entrySignal]) : entrySignal;
+    const end = Math.floor(now/MINUTE)*MINUTE;
+    try { if (!stop.aborted) bars = await readBars(pool,mint,now,stop,dip); }
+    catch { bars = {pool,mint,end,status:'unavailable'}; }
+    if (stop.aborted) bars = {pool,mint,end,status:'cancelled',attempts:bars?.attempts,durationMs:bars?.durationMs,retryCount:bars?.retryCount};
+    else if (!bars || bars.pool !== pool || bars.mint !== mint || bars.end !== end ||
+        (bars.status === 'complete' && !Number.isFinite(bars.priceChangePct))) {
+      bars = {pool,mint,end,status:'invalid_evidence'};
+    }
     result = evaluateGuards(input,settings,prior,bars,now);
+    if (risk.mode === 'live' && dip.unavailablePolicy === 'defer' && result.observed.guard_deterioration_hit == null) {
+      result.block = {block_code:'entry_price_unavailable',deferred:true,
+        reason:`30m pool price unavailable (${bars.failureReason ?? bars.status}); defer until next screening`};
+    }
   }
-  log?.('entry_guard',JSON.stringify({stage,pool,mint,decision:result.block?.block_code ?? 'pass',
-    modes:[risk.mode,settings.weakFeeOrganicGuard.mode,settings.repeatLowYieldGuard.mode],...result.observed}));
+  const identity = {stage,pool,mint,decision:result.block?.deferred ? 'defer' : result.block?.block_code ?? 'pass'};
+  log?.('entry_guard',JSON.stringify({...identity,block_code:result.block?.block_code ?? null,
+    modes:[risk.mode,settings.weakFeeOrganicGuard.mode,settings.repeatLowYieldGuard.mode],...result.observed,
+    ...(bars && {guard_candle_attempts:bars.attempts ?? []})}));
+  if (bars && log && !['cancelled','invalid_identity'].includes(bars.status) &&
+      (dip.meteoraFallbackMode === 'shadow' || dip.gmgnComparisonMode === 'shadow')) {
+    void compareGuardPrices({identity,input,bars,dip,now,log,request:gmgnRequest,expectedEpoch,transport,signal:entrySignal})
+      .catch(()=>{}); // Observation failures have no authority over entry.
+  }
   return result;
 }

@@ -20,6 +20,8 @@ import bs58 from "bs58";
 import { config, reloadManagementConfig, reloadScreeningThresholds, MIN_SAFE_BINS_BELOW } from "../config.js";
 import {
   buildBaseMintExposureTelemetry,
+  calendarSizingCurrent,
+  youngEntryCurrent,
   normalizeMeteoraTokenAgeEvidence,
   reconcileTokenAgeEvidence,
   recomputeFinalBaseMintAgePolicy,
@@ -43,9 +45,10 @@ import {
   updateExposureReservationPolicy,
 } from "../base-mint-exposures.js";
 import { log, logSnapshot } from "../logger.js";
-import { checkGuards, SOL_MINT } from '../guard-evidence.js';
+import { checkGuards, guardPriceCurrent, SOL_MINT } from '../guard-evidence.js';
 import { guardsActive } from '../entry-guards.js';
-import { bidDepth, startEntryShadow } from './entry-shadow.js';
+import { effectiveTrailingTrigger } from '../trailing-tiers.js';
+import { bidDepth, depthLevels, observeSignedSizing, startEntryShadow } from './entry-shadow.js';
 import {
   trackPosition,
   isVolumeShadowPending,
@@ -106,6 +109,7 @@ import { rpcUsageContext } from "./rpc-usage.js";
 // that break in ESM on Node 24. Dynamic import defers loading until
 // an actual on-chain call is needed (never triggered in dry-run).
 let _DLMM = null;
+let _dlmmSdk = null;
 let _StrategyType = null;
 let _getBinIdFromPrice = null;
 let _getPriceOfBinByBinId = null;
@@ -119,6 +123,7 @@ let _BIN_ARRAY_BITMAP_FEE = null;
 async function getDLMM() {
   if (!_DLMM) {
     const mod = await import("@meteora-ag/dlmm");
+    _dlmmSdk = mod;
     _DLMM = mod.default;
     _StrategyType = mod.StrategyType;
     _getBinIdFromPrice = mod.default?.getBinIdFromPrice;
@@ -1908,8 +1913,8 @@ async function assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, m
   const indexes = getBinArrayIndexesCoverage(lower, upper);
   const keys = getBinArrayKeysCoverage(lower, upper, poolPubkey, programId);
   let bank;
-  const depth = config.screening.sellPressureDepthRatio;
-  if (depth?.mode==='shadow') {
+  const levels = depthLevels(config.screening);
+  if (levels.length) {
     bank = await getConnection().getMultipleAccountsInfoAndContext([poolPubkey,...keys], 'confirmed').catch(()=>null);
   }
   const accounts = bank?.value?.length === keys.length+1 ? bank.value.slice(1) : await getConnection().getMultipleAccountsInfo(keys, "confirmed");
@@ -1943,11 +1948,11 @@ async function assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, m
       }
     }
   }
-  if (bank && depth?.mode==='shadow') {
+  if (bank && levels.length) {
     try {
       const sdk = await import('@meteora-ag/dlmm');
       return { ...bidDepth({sdk,program:pool.program,pubkey:poolPubkey,mint:pool.lbPair.tokenXMint.toString(),
-        keys,accounts,pair:bank.value[0],slot:bank.context.slot,levels:depth.depthLevelsPct}), observed_at:Date.now() };
+        keys,accounts,pair:bank.value[0],slot:bank.context.slot,levels}), observed_at:Date.now() };
     } catch { return null; }
   }
 }
@@ -2636,7 +2641,8 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
   if (resolved.status === 'blocked') return resolved;
   if (checkEntry) {
     const started = Date.now();
-    const risk = await getRiskFlags(baseMint, undefined, { signal: AbortSignal.timeout(5000), fresh: true }).catch(() => null);
+    const risk = config.screening.okxFilterEnabled === false ? null
+      : await getRiskFlags(baseMint, undefined, { signal: AbortSignal.timeout(5000), fresh: true }).catch(() => null);
     const ratio = gmgn?.responseMint === baseMint ? gmgn.priceVsAthPct ?? null : null;
     const rejected = tokenEntryBlock(config.screening, config.gmgn, ratio, risk);
     if (rejected) return rejected;
@@ -2644,7 +2650,9 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
     if (!Number.isFinite(checkedAt) || (ratio != null && Date.parse(gmgn.receivedAt) > Date.now()) || Date.now() - checkedAt > 60_000) {
       return {status:'blocked',block_code:'entry_risk_stale',reason:'Stale ATH or risk check'};
     }
-    resolved = { ...resolved, entryRisk: { risk, ratio, checkedAt } };
+    resolved = { ...resolved, entryRisk: { risk, ratio, checkedAt },
+      marketCapEvidence:gmgn?.responseMint===baseMint ? {responseMint:baseMint,marketCap:gmgn.marketCap,
+        receivedAt:gmgn.receivedAt,botDegenPct:gmgn.botDegenPct} : null };
   }
   if (!guards) return resolved;
   if (poolEntry.pool !== poolAddress || poolEntry.mint !== baseMint || !feeWithinBounds(poolEntry.fee_active_tvl_ratio, config.screening)) {
@@ -2659,8 +2667,10 @@ async function resolveFreshTokenAgeEvidence({ poolAddress, baseMint, meteoraEvid
       return {status:'blocked',block_code:'entry_guard_stale',reason:'Fresh pool and token observations required'};
     }
     const decision = await checkGuards({...poolEntry,token_age_hours:resolved.evidence.token_age_hours,
-      gmgn_token_info_bundler_pct:gmgn?.responseMint===baseMint ? gmgn.bundlerPct : null},config.screening,{stage:'deploy',log});
+      gmgn_token_info_bundler_pct:gmgn?.responseMint===baseMint ? gmgn.bundlerPct : null},config.screening,
+      {stage:'deploy',log,gmgnRequest:gmgnFetch,expectedEpoch:gmgn?.cooldownEpoch});
     if (decision.block) return {status:'blocked',...decision.block};
+    if (Date.now()-checkedAt > 60_000) return {status:'blocked',block_code:'entry_guard_stale',reason:'Guard input expired during price verification; defer'};
     resolved = {...resolved, guardEvidence:decision.observed, guardCheckedAt:checkedAt};
   }
   if (!config.screening.volumeRatioLiveEnabled) return resolved;
@@ -2700,7 +2710,8 @@ export function applyLiveDeployReservations(walletBalance, positionScan, reserva
   const reservedSol = Number(reservations?.reserved_lamports || 0) / 1e9;
   const reservedSlots = Number(reservations?.reserved_position_slots || 0);
   return {
-    walletBalance: { ...walletBalance, sol: Number(walletBalance?.sol) - reservedSol },
+    walletBalance: { ...walletBalance, sol: Number(walletBalance?.sol) - reservedSol,
+      ...(walletBalance?.sol_lamports != null && {sol_lamports:walletBalance.sol_lamports - (reservations?.reserved_lamports ?? 0)}) },
     positionScan: {
       ...positionScan,
       positions: [
@@ -2720,11 +2731,18 @@ export function applyLiveDeployReservations(walletBalance, positionScan, reserva
   };
 }
 
-export function authorizePreSignSolBalance({ walletSol, requiredSol, gasReserveSol, reservations, attemptId }) {
+export function authorizePreSignSolBalance({ walletSol, walletLamports, requiredSol, gasReserveSol, reservations, attemptId }) {
   const reservedByOthers = (reservations?.attempts || [])
     .filter(attempt => attempt.reserves_capital && attempt.attempt_id !== attemptId)
-    .reduce((sum, attempt) => sum + attempt.submitted_lamports, 0) / 1e9;
-  const availableSol = Number(walletSol) - reservedByOthers;
+    .reduce((sum, attempt) => sum + attempt.submitted_lamports, 0);
+  if (!Number.isSafeInteger(reservedByOthers) || reservedByOthers < 0) return false;
+  if (walletLamports != null) {
+    return Number.isSafeInteger(walletLamports) && Number.isFinite(walletSol) && Math.abs(walletLamports-walletSol*1e9)<=501 &&
+      Number.isFinite(requiredSol) && requiredSol>=0 &&
+      Number.isFinite(gasReserveSol) && gasReserveSol>=0 && walletLamports-reservedByOthers >=
+        Math.round(requiredSol*1e9) + Math.ceil(gasReserveSol*1e9);
+  }
+  const availableSol = Number(walletSol) - reservedByOthers / 1e9;
   return Number.isFinite(availableSol) && Number.isFinite(requiredSol) && Number.isFinite(gasReserveSol) &&
     requiredSol >= 0 && gasReserveSol >= 0 && availableSol >= requiredSol + gasReserveSol;
 }
@@ -2827,7 +2845,9 @@ async function deployPositionUnlocked({
   poolCache.delete(pool_address.toString()); // invalidate stale cache before deploy
   const pool = await getPool(pool_address);
   const baseMint = pool.lbPair.tokenXMint.toString();
-  if (guardsActive(config.screening) && pool.lbPair.tokenYMint.toString() !== SOL_MINT) {
+  if ((guardsActive(config.screening) || config.screening.fixedSlotAllocation?.enabled ||
+      config.screening.youngLowMarketCapGuard?.mode==='live' || config.screening.youngRepeatExposureCap?.mode==='live') &&
+      pool.lbPair.tokenYMint.toString() !== SOL_MINT) {
     return {success:false,blocked:true,block_code:'pool_quote_mismatch',error:'Expected wrapped SOL as the pool quote.'};
   }
   const entryProvenance = normalizeEntryProvenance(context.entryProvenance);
@@ -2895,7 +2915,7 @@ async function deployPositionUnlocked({
   // Lower DLMM is the deploy authority; executor checks are advisory only.
   let walletSnapshot = await getWalletBalances().catch(() => null);
   const positionScan = await getMyPositions({ force: true, silent: true });
-  if (!isDefinitivePositionScan(positionScan) || positionScan.wallet !== walletSnapshot?.wallet) {
+  if (!isDefinitivePositionScan(positionScan) || positionScan.wallet !== walletSnapshot?.wallet || positionScan.wallet !== getWalletAddress()) {
     return { success: false, blocked: true, block_code: "position_scan_incomplete", error: "Definitive active-wallet scan unavailable." };
   }
   for (const position of positionScan.positions) {
@@ -2912,6 +2932,7 @@ async function deployPositionUnlocked({
   walletSnapshot = available.walletBalance;
   const sizingConfig = sizingConfigFrom(config);
   const sizing = resolveDeploySizing(walletSnapshot, available.positionScan, sizingConfig);
+  let portfolioPositions = positionScan.positions;
   const explicitAmount = amount_y != null || amount_sol != null;
   const universalBlock = new Set([
     "position_scan_incomplete",
@@ -2945,7 +2966,10 @@ async function deployPositionUnlocked({
       age_evidence_resolution: ageResolution.resolution, reason: ageResolution.reason };
   }
   const tokenAgeEvidence = ageResolution.evidence;
-  const exposure = classifyBaseMintExposure({ wallet: walletAddress, baseMint });
+  const exposure = classifyBaseMintExposure({ wallet: walletAddress, baseMint, create:false });
+  if (exposure.migration_status !== 'complete') {
+    return {success:false,blocked:true,block_code:'exposure_reconciliation_required',reason:'Confirmed exposure history unavailable'};
+  }
   const authorizedAt = new Date().toISOString();
   const sizingDecisionId = crypto.createHash("sha256")
     .update(`${walletAddress}:${baseMint}:${pool_address}:${authorizedAt}`)
@@ -2953,9 +2977,22 @@ async function deployPositionUnlocked({
   const entrySnapshot = cloneFilterSnapshot(peekStagedFilterSnapshot(pool_address));
   let liveCheck = ageResolution;
   const riskOptions = { firstExposureSizing,
+    youngLowMarketCapGuard:config.screening.youngLowMarketCapGuard,
+    youngRepeatExposureCap:config.screening.youngRepeatExposureCap,
     youngRiskConfig: config.youngTokenRiskSizing, youngRiskObserved: entrySnapshot?.pool === pool_address && entrySnapshot?.base_mint === baseMint ? entrySnapshot.observed : {} };
+  const auditYoungEntry = (checked,stage) => {
+    const record = (guard,observed,unavailable) => {
+      if (!observed) return;
+      const decision = checked.block_code===guard ? guard : checked.block_code===unavailable ? 'defer' : 'pass';
+      log('entry_guard',JSON.stringify({stage,pool:pool_address,mint:baseMint,guard_checked_at:checked.authorized_at,
+        guard,mode:riskOptions[guard].mode,decision,...observed}));
+    };
+    record('youngRepeatExposureCap',checked.young_exposure_cap,'young_exposure_unavailable');
+    record('youngLowMarketCapGuard',checked.young_entry,'young_entry_unavailable');
+  };
   let policy = recomputeFinalBaseMintAgePolicy(sizing, {
     ...riskOptions,
+    marketCapEvidence:ageResolution.marketCapEvidence,
     activeWallet: walletAddress,
     baseMint,
     confirmedExposureCount: exposure.confirmed_exposure_count,
@@ -2968,12 +3005,13 @@ async function deployPositionUnlocked({
     minDeployTokenAgeHours: sizingConfig.minDeployTokenAgeHours,
     ageAwareSizingEnabled: sizingConfig.activePositionTierSizingEnabled,
   }).policy;
+  auditYoungEntry(policy,'deploy');
   if (policy.young_token_risk_sizing) log('deploy_policy', JSON.stringify({sizingDecisionId, pool_address, ...policy.young_token_risk_sizing, block_code:policy.block_code}));
   if (policy.status === "blocked") {
     log("deploy_policy", JSON.stringify(buildBaseMintExposureTelemetry("BASE_MINT_EXPOSURE_BLOCKED", {
       ...policy, sizing_decision_id: sizingDecisionId, caller: "deployPosition", pool_address, confirmed_exposure_count_before: policy.confirmed_exposure_count,
     })));
-    return { success: false, blocked: true, block_code: policy.block_code, base_mint: baseMint, policy };
+    return { success: false, blocked: true, block_code: policy.block_code, base_mint: baseMint, policy, reason:policy.reason };
   }
   log("deploy_policy", JSON.stringify(buildBaseMintExposureTelemetry("BASE_MINT_AGE_SIZING_DECISION", {
     ...policy, sizing_decision_id: sizingDecisionId, caller: "deployPosition", pool_address, confirmed_exposure_count_before: policy.confirmed_exposure_count,
@@ -3200,7 +3238,7 @@ async function deployPositionUnlocked({
     if (submitBalance?.error || submitBalance?.wallet !== wallet.publicKey.toString() ||
         !Number.isFinite(submitBalance?.sol) || submitBalance.sol < 0 ||
         !authorizePreSignSolBalance({
-          walletSol: submitBalance.sol, requiredSol: requiredAmount, gasReserveSol: sizingConfig.gasReserve,
+          walletSol: submitBalance.sol, walletLamports:submitBalance.sol_lamports, requiredSol: requiredAmount, gasReserveSol: sizingConfig.gasReserve,
           reservations: liveReservations, attemptId,
         })) {
       const error = new Error("Free SOL changed before transaction submission.");
@@ -3250,15 +3288,25 @@ async function deployPositionUnlocked({
   let submissionStarted = false;
   let emptyPositionFinalized = false;
   const finalizedSignatures = [];
+  const calendarEvidence = () => policy.calendar_captured_at ? {
+    calendar_balance_lamports:policy.calendar_balance_lamports,calendar_captured_at:policy.calendar_captured_at,
+    calendar_slot_sol:policy.canonical_amount_sol,calendar_slot_count:policy.allocation_divisor,
+    calendar_cap_sol:sizingConfig.maxDeployAmount,calendar_gas_reserve_sol:sizingConfig.gasReserve,
+    calendar_available_limit_sol:policy.available_limit_sol,calendar_final_sol:policy.adjusted_amount_sol,
+  } : {};
   const signedFilter = () => {
     const filterSnapshot = entrySnapshot?.pool === pool_address && entrySnapshot.base_mint === baseMint ? entrySnapshot : null;
     if (filterSnapshot && liveCheck.guardEvidence) Object.assign(filterSnapshot.observed,liveCheck.guardEvidence);
+    if (filterSnapshot && policy.young_entry) Object.assign(filterSnapshot.observed,policy.young_entry);
+    if (filterSnapshot && policy.young_exposure_cap) Object.assign(filterSnapshot.observed,policy.young_exposure_cap);
+    if (filterSnapshot) Object.assign(filterSnapshot.observed,calendarEvidence());
     if (filterSnapshot && liveCheck.entryRisk) {
       const { ratio, risk, checkedAt } = liveCheck.entryRisk;
       Object.assign(filterSnapshot.observed, {
         price_as_pct_of_ath: ratio ?? null, okx_risk_level: risk?.risk_level ?? null,
         okx_is_rugpull: risk?.is_rugpull ?? null, okx_is_wash_trading: risk?.is_wash ?? null,
-        okx_risk_coverage: risk?.risk_coverage ?? 'unavailable', entry_risk_checked_at: new Date(checkedAt).toISOString(),
+        okx_risk_coverage: config.screening.okxFilterEnabled === false ? 'disabled' : risk?.risk_coverage ?? 'unavailable',
+        entry_risk_checked_at: new Date(checkedAt).toISOString(),
       });
     }
     if (filterSnapshot && liveCheck.liveVolume) {
@@ -3323,7 +3371,7 @@ async function deployPositionUnlocked({
   let liquiditySubmissionStarted = false;
   const assertEntryPolicyCurrent = () => {
     if (isWideRange && liquiditySubmissionStarted) return;
-    if (!submissionStarted && walletWriter.emergency) {
+    if (walletWriter.emergency) {
       throw Object.assign(new Error('Stop loss has priority over unsigned entry'), {block_code:'stop_loss_priority'});
     }
     if (config.screening.entryPolicyInvalid || JSON.stringify([config.screening, config.gmgn?.athFilterPct]) !== entryRevision) {
@@ -3335,7 +3383,9 @@ async function deployPositionUnlocked({
     assertEntryPolicyCurrent();
     const currentSizingConfig = sizingConfigFrom(config);
     if (currentSizingConfig.activePositionTierSizingEnabled !== sizingConfig.activePositionTierSizingEnabled ||
-        currentSizingConfig.maxPositions !== sizingConfig.maxPositions) {
+        currentSizingConfig.maxPositions !== sizingConfig.maxPositions ||
+        ((!isWideRange || !liquiditySubmissionStarted) && (currentSizingConfig.maxDeployAmount !== sizingConfig.maxDeployAmount ||
+          currentSizingConfig.gasReserve !== sizingConfig.gasReserve || currentSizingConfig.deployAmountSol !== sizingConfig.deployAmountSol))) {
       const error = new Error("Deploy sizing policy changed before transaction submission.");
       error.block_code = "sizing_config_changed";
       throw error;
@@ -3357,9 +3407,15 @@ async function deployPositionUnlocked({
       error.block_code = "token_age_evidence_changed";
       throw error;
     }
-    const currentExposure = classifyBaseMintExposure({ wallet: walletAddress, baseMint });
+    const currentExposure = classifyBaseMintExposure({ wallet: walletAddress, baseMint, create:false });
+    if (currentExposure.migration_status !== 'complete') {
+      throw Object.assign(Error('Confirmed exposure history unavailable'),{block_code:'exposure_reconciliation_required'});
+    }
     const recomputed = recomputeFinalBaseMintAgePolicy(sizing, {
       ...riskOptions,
+      youngLowMarketCapGuard: isWideRange && liquiditySubmissionStarted ? undefined : riskOptions.youngLowMarketCapGuard,
+      youngRepeatExposureCap: isWideRange && liquiditySubmissionStarted ? undefined : riskOptions.youngRepeatExposureCap,
+      marketCapEvidence:refreshedAge.marketCapEvidence,
       activeWallet: walletAddress,
       baseMint,
       confirmedExposureCount: currentExposure.confirmed_exposure_count,
@@ -3372,12 +3428,13 @@ async function deployPositionUnlocked({
       minDeployTokenAgeHours: sizingConfig.minDeployTokenAgeHours,
       ageAwareSizingEnabled: sizingConfig.activePositionTierSizingEnabled,
     }, policy);
+    auditYoungEntry(recomputed.policy,'pre_sign');
     if (recomputed.policy.status !== 'blocked' && recomputed.policy.adjusted_amount_sol < Math.max(0.1, config.management.deployAmountSol)) {
       throw Object.assign(new Error('Refreshed deploy amount below minimum.'), {block_code:'deploy_below_minimum'});
     }
     const transition = classifyPreSignPolicyTransition(policy, recomputed.policy, { amountBearing, liquiditySubmissionStarted });
     if (transition.action === "block") {
-      const error = new Error(`Final token-age policy blocked before signing: ${transition.block_code}.`);
+      const error = new Error(recomputed.policy.reason ?? `Final token-age policy blocked before signing: ${transition.block_code}.`);
       error.block_code = transition.block_code;
       throw error;
     }
@@ -3388,6 +3445,11 @@ async function deployPositionUnlocked({
       });
       policy = { ...recomputed.policy, exposure_ledger_revision: updated.revision };
       reservationRevision = updated.revision;
+    } else if (!isWideRange) {
+      // A reconciled replacement may refresh evidence but never change the
+      // journaled amount or exposure classification of the original attempt.
+      reservationRevision = currentExposure.revision;
+      policy = {...recomputed.policy,exposure_ledger_revision:reservationRevision};
     }
     if (recomputed.amount_changed) {
       finalAmountY = policy.adjusted_amount_lamports / 1_000_000_000;
@@ -3433,7 +3495,7 @@ async function deployPositionUnlocked({
           log("deploy_submit", JSON.stringify({ event: "DEPLOY_RETRY_RANGE_REANCHORED",
             attempt_id: attemptId, replacement, previous_bin: previousBin,
             active_bin: activeBin.binId, min_bin_id: minBinId, max_bin_id: maxBinId }));
-        } else if (config.screening.sellPressureDepthRatio?.mode==='shadow') {
+        } else if (depthLevels(config.screening).length) {
           shadowBook = await assertRangeDoesNotRequireBinArrayInitialization(pool,minBinId,maxBinId);
         }
         observeEntry(shadowBook,replacement);
@@ -3464,29 +3526,56 @@ async function deployPositionUnlocked({
           !(liveCheck.guardEvidence && liveCheck.guardCheckedAt <= Date.now() && Date.now()-liveCheck.guardCheckedAt<=60_000)) {
         throw Object.assign(new Error('Pool guard observations expired before signing; defer'), {block_code:'entry_guard_stale'});
       }
+      if ((!isWideRange || !liquiditySubmissionStarted) && !guardPriceCurrent(liveCheck.guardEvidence,config.screening,Date.now())) {
+        throw Object.assign(new Error('30m pool price window changed before signing; defer'), {block_code:'entry_price_stale'});
+      }
       if (config.screening.volumeRatioLiveEnabled && (!isWideRange || !liquiditySubmissionStarted) &&
           !(liveCheck.liveVolume && liveCheck.volumeCheckedAt <= Date.now() && Date.now() - liveCheck.volumeCheckedAt <= 60_000)) {
         throw Object.assign(new Error('Volume evidence expired before signing; defer'), {block_code:'volume_ratio_unavailable'});
       }
       const finalSizingConfig = sizingConfigFrom(config);
       if (finalSizingConfig.activePositionTierSizingEnabled !== sizingConfig.activePositionTierSizingEnabled ||
-          finalSizingConfig.maxPositions !== sizingConfig.maxPositions) {
+          finalSizingConfig.maxPositions !== sizingConfig.maxPositions ||
+          ((!isWideRange || !liquiditySubmissionStarted) && (finalSizingConfig.maxDeployAmount !== sizingConfig.maxDeployAmount ||
+            finalSizingConfig.gasReserve !== sizingConfig.gasReserve || finalSizingConfig.deployAmountSol !== sizingConfig.deployAmountSol ||
+            finalAmountY > finalSizingConfig.maxDeployAmount))) {
         const error = new Error("Deploy sizing policy changed before transaction signing.");
         error.block_code = "sizing_config_changed";
         throw error;
+      }
+      if (!isWideRange || !liquiditySubmissionStarted) {
+        if (!explicitAmount && !calendarSizingCurrent(sizing,walletAddress)) {
+          throw Object.assign(Error('Wallet Calendar baseline changed or unavailable; defer'),{block_code:'wallet_calendar_changed'});
+        }
+        if (!youngEntryCurrent(policy,config.screening.youngLowMarketCapGuard)) {
+          throw Object.assign(Error('First-exposure market cap expired; defer'),{block_code:'young_entry_unavailable'});
+        }
+        if (riskOptions.youngRepeatExposureCap?.mode==='live' &&
+            (policy.young_exposure_cap?.guard_young_repeat_cap_hit !== false ||
+             !(Date.parse(policy.age_observed_at)<=Date.now() && Date.now()-Date.parse(policy.age_observed_at)<=60_000))) {
+          throw Object.assign(Error('Mint exposure evidence expired; defer'),{block_code:'young_exposure_unavailable'});
+        }
       }
       const raw = signDeployTransaction(transaction, signers, block.blockhash);
       const signature = signedTransactionSignature(transaction);
       if (transactionRecentBlockhash(transaction) !== block.blockhash) throw new Error("Signed transaction blockhash mismatch");
       journalSignedTransaction({
         wallet: walletAddress, baseMint, attemptId, signature, role,
+        // Require the same validated count at journaling, before any send.
+        ...((!isWideRange || !liquiditySubmissionStarted) && riskOptions.youngRepeatExposureCap?.mode==='live' &&
+          {expectedRevision:reservationRevision}),
         filterSnapshot: amountBearing ? signedFilter() : null,
         recentBlockhash: block.blockhash, lastValidBlockHeight: block.lastValidBlockHeight,
         positionAddress,
       });
-      if (amountBearing && !liquiditySubmissionStarted) {
+      if (amountBearing && (!isWideRange || !liquiditySubmissionStarted)) {
         logSnapshot({type:'entry_guard_authorization',pool:pool_address,position:positionAddress,attempt_id:attemptId,
-          mint:baseMint,signature, ...liveCheck.guardEvidence});
+          mint:baseMint,signature,replacement,...liveCheck.guardEvidence,...policy.young_entry,...policy.young_exposure_cap,...calendarEvidence()});
+        setImmediate(observeSignedSizing,{identity:{pool:pool_address,position:positionAddress,attempt_id:attemptId,mint:baseMint,signature,replacement},
+          settings:{...config.screening},policy,evidence:liveCheck.marketCapEvidence,sdk:_dlmmSdk,pool,now:Date.now(),
+          book:shadowBook,range:{strategy:activeStrategy,min:minBinId,max:maxBinId,step:actualBinStep},
+          portfolio:{wallet:walletAddress,positions:portfolioPositions,getTracked:()=>getTrackedPositions(true,walletAddress),reservedLamports:reservations.reserved_lamports,
+            baseline:sizing.calendar_balance_lamports/1e9},emit:logSnapshot});
       }
       phaseTransactions.push({ signature, lastValidBlockHeight: block.lastValidBlockHeight });
       submissionStarted = true;
@@ -3568,7 +3657,9 @@ async function deployPositionUnlocked({
             baseMint,
             positionAddress,
             evidenceObservedAt,
+            remainingCapacity:sizingConfig.maxPositions-reservations.reserved_position_slots,
           });
+          if (retryEvidence.retry) portfolioPositions=walletScan.positions;
         } catch (reconciliationError) {
           retryEvidence = { retry: false, reason: `rpc_unverifiable:${String(reconciliationError.message).slice(0, 120)}` };
         }
@@ -3931,7 +4022,7 @@ function buildTrailingStatus(positionAddress, pnlPct) {
     effective_trailing_drop_pct: effectiveTrailingDropPct,
     trailing_stop_pnl_pct: trailingStopPnlPct,
     trailing_active: !!tracked?.trailing_active,
-    trailing_trigger_pct: config.management.trailingTriggerPct,
+    trailing_trigger_pct: effectiveTrailingTrigger(tracked, config.management),
     trailing_current_drop_from_peak_pct: safePeakPnlPct != null && Number.isFinite(safePnlPct)
       ? Math.round((safePeakPnlPct - safePnlPct) * 100) / 100
       : null,

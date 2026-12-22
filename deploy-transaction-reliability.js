@@ -202,6 +202,7 @@ export function classifyExpiredUnlandedDeployEvidence({
   baseMint,
   positionAddress,
   evidenceObservedAt,
+  remainingCapacity,
 }) {
   if (!Array.isArray(transactions) || transactions.length === 0 || transactions.some(tx => (
     typeof tx?.signature !== "string" || !Number.isSafeInteger(tx?.lastValidBlockHeight) || tx.lastValidBlockHeight < 0
@@ -218,14 +219,25 @@ export function classifyExpiredUnlandedDeployEvidence({
   if (expectedPositionAccount !== null) return { retry: false, reason: "expected_position_present_or_unverifiable" };
   const evidenceTime = Date.parse(evidenceObservedAt);
   const scanObservedAt = Date.parse(walletScan?.source_observed_at || walletScan?.observed_at || "");
-  if (!walletScan?.complete || walletScan.partial || walletScan.scan_complete !== true || walletScan.source !== "rpc" || walletScan.wallet !== wallet
+  if (walletScan?.complete !== true || walletScan.partial !== false || walletScan.scan_complete !== true || walletScan.source !== "rpc" || walletScan.wallet !== wallet
+      || walletScan.protection_only === true || walletScan._wideRangeIncomplete === true
       || walletScan.error != null || walletScan.scan_error != null || !Array.isArray(walletScan.positions)
       || walletScan.total_positions !== walletScan.positions.length || !Number.isFinite(evidenceTime)
       || !Number.isFinite(scanObservedAt) || scanObservedAt < evidenceTime) {
     return { retry: false, reason: "wallet_scan_not_fresh_and_definitive" };
   }
-  const conflict = walletScan.positions?.some(position => position.position === positionAddress
-    || (position.pool === poolAddress && (position.base_mint ?? position.baseMint) === baseMint));
+  if (remainingCapacity !== undefined && (!Number.isSafeInteger(remainingCapacity) || walletScan.total_positions>=remainingCapacity)) {
+    return { retry: false, reason: 'no_position_capacity' };
+  }
+  const seen=new Set();
+  for (const pos of walletScan.positions) {
+    if (![pos?.position,pos?.pool,pos?.base_mint ?? pos?.baseMint].every(id=>typeof id==='string' && id.trim()) || seen.has(pos.position)) {
+      return {retry:false,reason:'incomplete_exposure_identity'};
+    }
+    seen.add(pos.position);
+  }
+  const conflict = walletScan.positions.some(position => position.position === positionAddress
+    || position.pool === poolAddress || (position.base_mint ?? position.baseMint) === baseMint);
   return conflict
     ? { retry: false, reason: "expected_exposure_present" }
     : { retry: true, reason: "expired_unlanded" };

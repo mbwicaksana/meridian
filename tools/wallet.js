@@ -237,6 +237,7 @@ export async function getWalletBalances() {
 
     return {
       wallet: walletAddress,
+      sol_lamports: lamports,
       sol: roundTo(solBalance, 6),
       sol_price: roundTo(solPrice, 2),
       sol_usd: roundTo(solUsd, 2),

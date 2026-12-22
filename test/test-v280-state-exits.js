@@ -142,3 +142,58 @@ test("trigger and tier boundaries retain 1 / 0.75 / 2 / 2.5 semantics", () => {
     assert.equal(h.context.getDynamicTrailingDrop(peak, management()), drop);
   }
 });
+
+const agePolicy = management({ trailingTriggerPct:4, trailingDropPct:1,
+  ageBasedTrailing:{mode:'live',afterMinutes:60,triggerPct:3},
+  trailingDropTiers:[{peakPct:5,dropPct:1},{peakPct:10,dropPct:1.5}], stopLossPct:-15 });
+const aged = (ms,peak,extra={}) => memory(tracked({deployed_at:new Date(EPOCH-ms).toISOString(),
+  peak_pnl_pct:peak,trailing_active:false,...extra}));
+
+test('both poll and scheduled paths use the exact age of the current position, not mint or rounded API age',()=>{
+  for (const [age,peak,armed] of [[3599999,3.99,false],[3599999,4,true],[3600000,2.99,false],[3600000,3,true],[3600001,3.1,true]]) {
+    for (const scheduled of [false,true]) {
+      const h=aged(age,peak,{token_age_hours_at_deploy:200});
+      const p=observation('now',peak,{age_minutes:age<3600000?600:0});
+      if (scheduled) h.context.updatePnlAndCheckExits('p',p,agePolicy);
+      else h.context.evaluateTrailingExitV215('p',p,{confirmTicks:2},agePolicy);
+      assert.equal(h.snapshot().positions.p.trailing_active,armed);
+    }
+  }
+  for(const overrides of [{deployed_at:null},{deployed_at:'invalid'},{deployed_at:new Date(EPOCH+1).toISOString()},{peak_authority_version:null}]) {
+    const h=aged(7200000,3.5,overrides);
+    tick(h,'one',2,agePolicy);
+    h.context.updatePnlAndCheckExits('p',observation('two',2),agePolicy);
+    assert.equal(h.snapshot().positions.p.trailing_active,false);
+  }
+});
+
+test('a verified earlier peak can arm at 60m, but stale, duplicated or conflicting evidence cannot close',()=>{
+  const h=aged(3600000,3.1);
+  const run=(id,pnl,extra={})=>h.context.evaluateTrailingExitV215('p',observation(id,pnl,extra),{confirmTicks:2},agePolicy);
+  assert.equal(run('young',1,{source_observed_at:new Date(EPOCH-1).toISOString()}),null);
+  assert.equal(h.snapshot().positions.p.trailing_active,false);
+  assert.equal(run('one',2.1).pending_count,1);
+  assert.equal(run('one',2.1),null);
+  assert.equal(run('two',2,{reported_pnl_pct:10}).blocked,true);
+  assert.equal(run('three',2).pending_count,1);
+  assert.equal(run('old',2,{source_observed_at:new Date(EPOCH-16000).toISOString()}).blocked,true);
+  assert.equal(run('four',2).pending_count,1);
+  assert.equal(run('bounce',2.11),null);
+  assert.equal(run('five',1).pending_count,1);
+  h.at(3000);
+  const result=run('six',.5,{source_observed_at:new Date(EPOCH+3000).toISOString()});
+  assert.equal(result.action,'TRAILING_TP');assert.equal(result.needs_confirmation,false);
+  assert.equal(h.snapshot().positions.p.close_intent_active,true);
+  assert.equal(run('seven',1),null);
+});
+
+test('a position already armed before minute 60 retains pending evidence across the age boundary',()=>{
+  const h=aged(3599000,4.5);
+  assert.equal(tick(h,'first',3.5,agePolicy).pending_count,1);
+  h.at(2000);
+  const second=h.context.evaluateTrailingExitV215('p',observation('second',3.49,{source_observed_at:new Date(EPOCH+2000).toISOString()}),
+    {confirmTicks:2,source:'rpc'},agePolicy);
+  assert.equal(second.needs_confirmation,false);
+  const emergency=aged(3600000,3.5);
+  assert.equal(emergency.context.updatePnlAndCheckExits('p',observation('stop',-16),agePolicy).action,'STOP_LOSS');
+});

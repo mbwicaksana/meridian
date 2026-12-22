@@ -13,6 +13,13 @@ The root JSON files are shipped and used directly by setup and runtime. Do not
 copy values from archived examples or another server. Setup merges user changes
 into these files. Keep changes as valid JSON with the correct types.
 
+## Deployment sizing
+
+See [deployment capacity](CONFIG-DRIVEN-CAPACITY.md) for the optional Wallet
+Calendar baseline, hard cap, first-exposure multiplier and live-balance limit.
+See [entry filters and observations](ENTRY-GUARDS.md) for the young-mint veto,
+shadow sizing, depth, daily SOL alerts and portfolio stress estimates.
+
 ## Range tuning
 
 See [automatic range offsets](auto-bins-offset.md) for the complete contract.
@@ -28,13 +35,48 @@ emergencyPriceDropPct equal; inspect validation before changing either. Trailing
 activation, tier drops and recovery are separate settings. In-range does not
 disable PnL-triggered SL. Shadow guard configuration is not live enforcement.
 
-### OKX Soft Mode
-
-Set these two fields in the server's `user-config.json` and restart Meridian
-through PM2 to apply them to both screening and deployment:
+### Position-age trailing activation
 
 ```json
 {
+  "trailingTakeProfit": true,
+  "trailingTriggerPct": 4,
+  "ageBasedTrailing": {"mode":"live", "afterMinutes":60, "triggerPct":3},
+  "trailingDropPct": 1,
+  "trailingDropTiers": [{"peakPct":5,"dropPct":1}, {"peakPct":10,"dropPct":1.5}]
+}
+```
+
+With `live`, compare the position's confirmed peak against 4% before minute
+60 and 3% starting at minute 60. Age is elapsed time from the tracked
+`deployed_at` to the observation, not the token's age. Missing lifecycle time
+does not lower the threshold. The entire confirmed peak history counts, even
+on an already-open position after restart. A 3.1% peak can therefore arm at
+minute 60 with a 2.1% floor. Two distinct, eligible observations at or below
+the floor are still required with the default confirmation setting. The live
+drop tiers, signed PnL check and stop-loss priority still apply. An armed
+position stays armed across the age boundary.
+
+Omit the age rule or set `mode:"off"` for the static trigger. The lower
+trigger must be positive, at most `trailingTriggerPct` and at least the
+enabled stagnation peak. `afterMinutes` is a positive whole number. An invalid
+reload retains the last valid activation policy; invalid startup settings
+disable the age tier. The timestamped poll log includes `trailing_trigger_pct`.
+
+### OKX entry filter
+
+Set `"okxFilterEnabled": false` in `user-config.json` to skip OKX enrichment
+and risk checks during screening and pre-sign refreshes. OKX wash-trading and
+liquidity-removal flags then have no veto. Snapshots report `disabled`, not a
+clean risk check. GMGN filters, the developer blocklist and ATH thresholds still
+apply. If an ATH limit is configured, missing price evidence still blocks entry.
+
+The switch defaults to `true` for existing installations. For Soft Mode, use
+the settings below and restart Meridian through PM2:
+
+```json
+{
+  "okxFilterEnabled": true,
   "requireOkxRiskCheck": false,
   "blockOkxRugpull": true
 }

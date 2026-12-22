@@ -797,6 +797,7 @@ const toolMap = {
       minTokenAgeHours: ["screening", "minTokenAgeHours"],
       maxTokenAgeHours: ["screening", "maxTokenAgeHours"],
       athFilterPct:     ["screening", "athFilterPct"],
+      okxFilterEnabled: ["screening", "okxFilterEnabled"],
       requireOkxRiskCheck: ["screening", "requireOkxRiskCheck"],
       blockOkxRugpull: ["screening", "blockOkxRugpull"],
       loneCandidateMinDegen: ["screening", "loneCandidateMinDegen"],
@@ -983,7 +984,7 @@ const toolMap = {
     const BOOLEAN_CONFIG_KEYS = new Set([
       "dryRun", "trailingTakeProfit", "stagnationExitEnabled", "stopLossSuppressPriceFailure",
       "smartWalletRefreshEnabled", "avoidPvpSymbols", "blockPvpSymbols",
-      "requireOkxRiskCheck", "blockOkxRugpull",
+      "okxFilterEnabled", "requireOkxRiskCheck", "blockOkxRugpull",
       "excludeHighSupplyConcentration", "repeatDeployCooldownEnabled",
       "darwinEnabled", "solMode", "autoSwapAfterClaim", "lpAgentRelayEnabled",
       "pnlDynamicCacheTtlEnabled", "pnlDepositsMissingFallbackEnabled", "pnlBinSpikeFilterEnabled",
@@ -1382,7 +1383,7 @@ async function executeToolUnlocked(name, args, deployContext) {
         notifySwap({ inputSymbol: args.input_mint?.slice(0, 8), outputSymbol: args.output_mint === "So11111111111111111111111111111111111111112" || args.output_mint === "SOL" ? "SOL" : args.output_mint?.slice(0, 8), amountIn: result.amount_in, amountOut: result.amount_out, tx: result.tx }).catch(() => {});
       } else if (name === "deploy_position") {
         notifyDeploy({
-          pair: result.pool_name || args.pool_name || result.pool_address?.slice(0, 8) || args.pool_address?.slice(0, 8),
+          pair: result.pool_name || result.pool?.slice(0, 8) || result.pool_address?.slice(0, 8),
           amountSol: result.amount_y ?? result.adjusted_amount_sol ?? result.sizing?.adjusted_amount_sol ?? result.would_deploy?.amount_y,
           strategy: result.strategy,
           position: result.position,
@@ -1959,7 +1960,8 @@ async function runSafetyChecks(name, args, deployContext = {}) {
           return { pass: false, reason: `Deploy sizing blocked: ${sizing.block_code}.`, preflight: sizing };
         }
         args._sizing = sizing;
-      } else if (sizing.block_code === "position_scan_incomplete" ||
+      } else if (sizing.block_code === "sizing_config_invalid" ||
+          sizing.block_code === "position_scan_incomplete" ||
           sizing.block_code === "position_scan_wallet_mismatch" ||
           sizing.block_code === "position_identity_invalid" ||
           sizing.block_code === "wallet_balance_invalid" ||
@@ -2025,7 +2027,9 @@ async function runSafetyChecks(name, args, deployContext = {}) {
       if (process.env.DRY_RUN !== "true") {
         const gasReserve = config.management.gasReserve;
         const minRequired = amountY + gasReserve;
-        if (balance.sol < minRequired) {
+        if (balance.sol_lamports != null
+            ? !Number.isSafeInteger(balance.sol_lamports) || balance.sol_lamports < Math.round(amountY*1e9) + Math.ceil(gasReserve*1e9)
+            : balance.sol < minRequired) {
           return {
             pass: false,
             reason: `Insufficient SOL: have ${balance.sol} SOL, need ${minRequired} SOL (${amountY} deploy + ${gasReserve} gas reserve).`,
@@ -2063,16 +2067,18 @@ async function runSafetyChecks(name, args, deployContext = {}) {
       // Block LLM from changing safety-critical fields
       const BLOCKED_CONFIG_KEYS = new Set([
         "maxDeployAmount", "maxPositions", "gasReserve",
+        "fixedSlotAllocation", "youngLowMarketCapGuard", "youngRepeatExposureCap", "firstExposureSizing", "repeatExposureRiskSizing",
+        "positionDepthRatio", "sellPressureDepthRatio", "dailyRealizedLossLimit", "portfolioRiskBudget",
         "deployAmountSol", "positionSizePct", "minSolToOpen",
         "stopLossPct",
         "takeProfitPct", "takeProfitFeePct",
-        "trailingTakeProfit", "trailingTriggerPct", "trailingDropPct", "trailingDropTiers",
+        "trailingTakeProfit", "trailingTriggerPct", "trailingDropPct", "trailingDropTiers", "ageBasedTrailing",
         "stagnationExitEnabled", "stagnationPeakPct", "stagnationMinAgeMinutes", "stagnationMaxAgeMinutes",
         "stopLossSuppressPriceFailure",
         "minFeePerTvl24h", "outOfRangeWaitMinutes",
         "minAgeBeforeYieldCheck", "pnlSanityMaxDiffPct",
         "maxVolatility", "minVolatility", "minFeeActiveTvlRatio",
-        "requireOkxRiskCheck", "blockOkxRugpull", "athFilterPct", "gmgnAthFilterPct",
+        "okxFilterEnabled", "requireOkxRiskCheck", "blockOkxRugpull", "athFilterPct", "gmgnAthFilterPct",
         "lpAgentRelayEnabled", "solMode",
       ]);
       const changes = args.changes || {};

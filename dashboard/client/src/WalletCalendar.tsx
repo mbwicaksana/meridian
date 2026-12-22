@@ -57,8 +57,9 @@ export function WalletCalendar() {
     const date = `${month}-${String(i + 1).padStart(2, "0")}`;
     const row = rows.find(d => d.date === date);
     const delta = row?.status === "captured" ? cardNumber(row.delta_lamports) : null;
+    const waiting = row?.report_date && ["open_positions", "unavailable", "checking"].includes(String(row.status));
     const status = row?.status === "captured" ? "Baseline" : date < "2026-11-03" || date > today ? "—"
-      : date < today ? "No snapshot" : row?.status === "open_positions" ? "Waiting" : "Pending";
+      : waiting ? "Waiting" : date < today ? "No snapshot" : "Pending";
     const label = delta === null ? status : signedSol(delta);
     const compact = delta !== null ? compactSol(delta) : status === "Baseline" ? "Base" : status === "No snapshot" ? "N/A" : status === "—" ? "—" : "…";
     return { date, day: i + 1, delta, label, compact, row };
@@ -98,6 +99,7 @@ export function WalletCalendar() {
       {dailyChange !== null && <div><dt>Daily change</dt><dd className={tone(dailyChange)}>{signedSol(dailyChange)} · {pct(chosen?.delta_pct)}</dd></div>}
       <div><dt>Captured</dt><dd>{time(chosen?.captured_at)}</dd></div>
       {dailyChange === null && <div><dt>Status</dt><dd>{chosen?.status === "open_positions" ? "Waiting for positions to close" : days.find(d => d.date === selected)?.label}</dd></div>}
+      {!!chosen?.report_date && !!chosen.next_attempt_at && <div><dt>Next attempt</dt><dd>{time(chosen.next_attempt_at)}</dd></div>}
       {chosen?.status === "captured" && !!chosen.previous_date && <>
         <div><dt>Previous snapshot</dt><dd>{chosen.previous_captured_at ? time(chosen.previous_captured_at) : text(chosen.previous_date)}</dd></div>
         <div><dt>Recorded deposits</dt><dd>{sol(chosen.deposits_lamports)}</dd></div>
@@ -131,7 +133,7 @@ export function WalletCalendar() {
         <div><dt>Remaining profit</dt><dd className={tone(remainingProfit)}>{sol(remainingProfit)}</dd></div>
       </dl>
     </section>
-    <Panel title="Daily change" kicker="SOL · 22:00 WIB (UTC+7)" action={<CalendarSwitch view={view} onChange={setView} />}>
+    <Panel title="Daily change" kicker="SOL · 21:00 WIB (UTC+7)" action={<CalendarSwitch view={view} onChange={setView} />}>
       <MonthNavigation label={monthLabel} move={move} canAdvance={month < today.slice(0, 7)} />
       {view === "calendar" ? <>
         <div className="calendar-grid" role="grid" aria-label={`Daily SOL changes for ${monthLabel}`}>
@@ -160,7 +162,7 @@ export function WalletCalendar() {
           {selected === date && detail}
         </div>)}
       </div>}
-      <details><summary>How it works</summary><p>Daily changes exclude recorded external deposits and withdrawals. Unrecorded transfers still affect the result. Network fees remain included. This is wallet balance change, not settled trading profit. Snapshots start at 22:00 WIB on the report date. If positions are open or the balance cannot be verified, Meridian retries every 10 minutes until midnight. Missing days are not backfilled; corrections apply between actual snapshot timestamps.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
+      <details><summary>How it works</summary><p>Daily changes exclude recorded external deposits and withdrawals. Unrecorded transfers still affect the result. Network fees remain included. This is wallet balance change, not settled trading profit. Snapshots start at 21:00 WIB. If positions are open or the balance cannot be verified, Meridian retries every 10 minutes until it succeeds, even after midnight. A delayed snapshot stays on its original report date. Transfers are counted between actual snapshot times.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
     </Panel></>}
   </div>;
 }

@@ -198,6 +198,7 @@ export function buildPnlTickSnapshot(position, tracked = null, tickId = null, gu
     in_range: position?.in_range ?? null,
     peak_pnl_pct: tracked?.peak_pnl_pct ?? null,
     trailing_active: !!tracked?.trailing_active,
+    trailing_trigger_pct: position?.trailing_trigger_pct ?? null,
     pending_peak_pnl_pct: tracked?.pending_peak_pnl_pct ?? null,
     pending_peak_confirm_count: tracked?.pending_peak_confirm_count ?? 0,
     pending_peak_started_at: tracked?.pending_peak_started_at ?? null,

@@ -193,7 +193,7 @@ test("exact HORSE-SOL incident replay produces zero positive-exit close intents"
 test("index.js applies v2.1.15 trailing evaluation in scheduled management", () => {
   const mgmtBlock = indexSrc.slice(
     indexSrc.indexOf("for (const p of positionData) {", indexSrc.indexOf("Classify SL/trailing first")),
-    indexSrc.indexOf("const guardResults = new Map();")
+    indexSrc.indexOf("const actionMap = new Map();", indexSrc.indexOf("Classify SL/trailing first"))
   );
   assert.ok(mgmtBlock.includes("evaluateTrailingExitV215"), "scheduled management must call evaluateTrailingExitV215");
 });
@@ -209,7 +209,7 @@ test("index.js applies v2.1.15 trailing evaluation in PnL poller", () => {
 test("index.js applies v2.1.15 direct TP once in each position evaluation", () => {
   const managementBlock = indexSrc.slice(
     indexSrc.indexOf("for (const p of positionData) {", indexSrc.indexOf("Classify SL/trailing first")),
-    indexSrc.indexOf("const guardResults = new Map();")
+    indexSrc.indexOf("const actionMap = new Map();", indexSrc.indexOf("Classify SL/trailing first"))
   );
   const pollerBlock = indexSrc.slice(indexSrc.indexOf("function evaluatePnlPollPosition"), indexSrc.indexOf("export function startCronJobs"));
   assert.ok(managementBlock.includes("evaluateDirectTPV215"), "scheduled management must evaluate direct TP");

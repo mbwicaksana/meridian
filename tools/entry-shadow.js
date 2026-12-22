@@ -1,6 +1,10 @@
 import BN from 'bn.js';
 import { readPoolBars, SOL_MINT } from '../guard-evidence.js';
 
+// Concentration can reuse a completed window. It never needs to initiate a
+// second request or consume the live price guard's longer transport budget.
+const concentrationRead = {candleFetchLimit:30,requestTimeoutMs:3500,maxTotalDurationMs:3500,maxRetries:0};
+
 // Use the confirmed accounts from the required pre-deploy rent check. Measure
 // SOL strictly BELOW the current bin, before our own liquidity is present.
 export function bidDepth({sdk, program, pubkey, mint, keys, accounts, pair, slot, levels}) {
@@ -63,6 +67,94 @@ export function measurePressure(trades, mint, cutoff, book, windows) {
   return result;
 }
 
+export function depthLevels(settings) {
+  return [...new Set([settings.sellPressureDepthRatio,settings.positionDepthRatio]
+    .flatMap(rule=>rule?.mode==='shadow' ? rule.depthLevelsPct : []))];
+}
+
+// Use the same SDK, mint accounts, clock and exact Y amount as the signed
+// strategy. Include the active bin in the plan, but never in bid depth.
+export function positionDepth(book, range, lamports, levels, sdk, pool) {
+  if (!book || !pool || !sdk || range?.strategy!=='bid_ask' || book.active_bin!==range.max || range.step!==book.bin_step ||
+      !Number.isSafeInteger(range.min) || !Number.isSafeInteger(range.max) || !Number.isSafeInteger(lamports) || lamports<=0) return null;
+  const width=range.max-range.min+1;
+  if (width<2 || width>70) return null;
+  const zero=new BN(0);
+  const plan=sdk.toAmountsBothSideByStrategy(range.max,range.step,range.min,range.max,zero,new BN(lamports),zero,zero,
+    sdk.StrategyType.BidAsk,pool.tokenX.mint,pool.tokenY.mint,pool.clock);
+  const amounts=new Map(plan.map(b=>[b.binId,b.amountY.toNumber()]));
+  if (amounts.size!==width || !amounts.has(range.max)) return null;
+  return Object.fromEntries(levels.map(level=>{
+    const d=book.depth?.[level];
+    if (!Number.isSafeInteger(d?.bins) || d.bins<1 || !Number.isFinite(d.sol) || d.sol<0) return [level,null];
+    let allocated=0;
+    for(let offset=1;offset<=Math.min(d.bins,width-1);offset++) {
+      const amount=amounts.get(range.max-offset);
+      if (!Number.isSafeInteger(amount) || amount<0) return [level,null];
+      allocated+=amount;
+    }
+    if (allocated>lamports) return [level,null];
+    const own=allocated/1e9;
+    return [level,{bins:d.bins,allocated_sol:own,existing_sol:d.sol,ratio_pct:d.sol>0 ? 100*own/d.sol : null,
+      share_pct:own+d.sol>0 ? 100*own/(own+d.sol) : null}];
+  }));
+}
+
+export function repeatSizingShadow(policy, fee, evidence, rule, now=Date.now()) {
+  const at=Date.parse(evidence?.receivedAt);
+  const rate=evidence?.botDegenPct;
+  const bot=evidence?.responseMint===policy.base_mint && at<=now && now-at<=60000 && Number.isFinite(rate) && rate>=0 && rate<=100 ? rate : null;
+  const known=bot!=null && Number.isFinite(fee) && fee>=0;
+  const eligible=!policy.explicit_override && policy.exposure_classification==='repeat' && policy.token_age_hours<rule.tokenAgeHoursBelow;
+  const match=eligible ? (known ? fee===rule.baseFeePct && bot>=rule.gmgnBotDegenPctMin : null) : false;
+  const cents=match ? Math.min(policy.adjusted_amount_cents,Math.floor(policy.canonical_amount_cents*Math.round(rule.sizeMultiplier*100)/100)) : null;
+  return {match,base_fee_pct:fee ?? null,bot_degen_pct:bot,bot_observed_at:bot!=null ? evidence.receivedAt : null,age_hours:policy.token_age_hours,
+    exposure:policy.exposure_classification,live_sol:policy.adjusted_amount_sol,multiplier:rule.sizeMultiplier,
+    simulated_sol:match==null ? null : match ? cents/100 : policy.adjusted_amount_sol,
+    below_minimum:match ? cents/100 < policy.minimum_deploy_sol : null};
+}
+
+export function portfolioRiskShadow({wallet,positions,tracked,reservedLamports,amount,baseline,rule}) {
+  const open=new Map(tracked.filter(t=>t.owner_wallet===wallet && t.closed===false).map(t=>[t.position,t]));
+  const unknown={status:'unavailable',would_exceed:null};
+  if (!(baseline>0) || !Number.isFinite(baseline) || !Number.isSafeInteger(reservedLamports) || reservedLamports<0 ||
+      !Number.isFinite(amount) || amount<=0 || open.size!==positions.length) return unknown;
+  let active=0;
+  for(const pos of positions) {
+    const t=open.get(pos.position);
+    if (!t || t.pool!==pos.pool || t.base_mint!==(pos.base_mint ?? pos.baseMint) || !Number.isFinite(t.amount_sol) || t.amount_sol<=0) return unknown;
+    active+=t.amount_sol;
+  }
+  const total=active+reservedLamports/1e9+amount;
+  const stress=total*rule.stressLossPct/100;
+  return {status:'complete',active_sol:active,reserved_sol:reservedLamports/1e9,planned_sol:amount,baseline_sol:baseline,
+    stress_loss_pct:rule.stressLossPct,stress_loss_sol:stress,risk_pct:100*stress/baseline,max_risk_pct:rule.maxRiskPct,
+    would_exceed:stress>baseline*rule.maxRiskPct/100};
+}
+
+// Log the exact signed size, including any last-minute age change or retry.
+// Observers are never inputs to authorization or transaction construction.
+export function observeSignedSizing({identity,settings,policy,evidence,book,range,sdk,pool,portfolio,emit,now=Date.now()}) {
+  const write=(type,read)=>{
+    let result;
+    try { result=read(); } catch { result={status:'unavailable'}; }
+    try { emit({...identity,type,shadow_only:true,...result}); } catch { /* no trading authority */ }
+  };
+  const depth=settings.positionDepthRatio;
+  if (depth?.mode==='shadow') write('position_depth_shadow',()=>{
+    const fresh=book?.observed_at<=now && now-book.observed_at<=60_000;
+    const levels=fresh ? positionDepth(book,range,policy.adjusted_amount_lamports,depth.depthLevelsPct,sdk,pool) : null;
+    return {levels,range,observed_at:book?.observed_at ?? null,slot:book?.slot ?? null,amount_sol:policy.adjusted_amount_sol,
+      status:levels==null ? 'unavailable' : Object.values(levels).every(Boolean) ? 'complete' : 'partial'};
+  });
+  if (settings.repeatExposureRiskSizing?.mode==='shadow') write('repeat_sizing_shadow',()=>{
+    const fee=pool?.getFeeInfo().baseFeeRatePercentage.toNumber();
+    return repeatSizingShadow(policy,fee,evidence,settings.repeatExposureRiskSizing,now);
+  });
+  if (settings.portfolioRiskBudget?.mode==='shadow') write('portfolio_risk_shadow',()=>
+    portfolioRiskShadow({...portfolio,tracked:portfolio.getTracked(),amount:policy.adjusted_amount_sol,rule:settings.portfolioRiskBudget}));
+}
+
 // Fire-and-forget. The cutoff and book are fixed before submission, and the
 // position/attempt tie the observation to its outcome even if entry is aborted.
 export async function startEntryShadow({pool,mint,position,attemptId,settings,book,observed,emit,request=fetch,readBars=readPoolBars,now=Date.now()}) {
@@ -76,7 +168,7 @@ export async function startEntryShadow({pool,mint,position,attemptId,settings,bo
       participation_pct:fresh ? observed.unique_trader_participation_5m_pct : null});
   }
   if (settings.poolVolumeConcentration?.mode==='shadow') {
-    tasks.push(readBars(pool,mint,now).then(b=>emit({...id,type:'pool_concentration_shadow',status:b.status,end:b.end,
+    tasks.push(readBars(pool,mint,now,undefined,concentrationRead).then(b=>emit({...id,type:'pool_concentration_shadow',status:b.status,end:b.end,
       volume_5m_usd:b.recent ?? null,volume_30m_usd:b.volume ?? null,share_pct:b.concentrationPct ?? null,price_change_30m_pct:b.priceChangePct ?? null})));
   }
   const pressure=settings.sellPressureDepthRatio;

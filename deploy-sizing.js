@@ -1,4 +1,6 @@
 import { assertCompletePositionScan } from "./portfolio-report.js";
+import { readWalletBaseline, fixedSlotSettings } from './wallet-snapshots.js';
+import { youngEntryDecision, youngExposureDecision } from './entry-guards.js';
 import { PublicKey } from "@solana/web3.js";
 
 export const BASE_MINT_AGE_SIZING_POLICY_ID = "BASE_MINT_AGE_AWARE_SIZING_V1";
@@ -36,6 +38,7 @@ const BASE_MINT_TELEMETRY_FIELDS = Object.freeze([
   "canonical_amount_sol", "raw_adjusted_amount_sol", "desired_adjusted_amount_sol", "adjusted_amount_sol",
   "active_positions", "reserved_position_slots", "allocation_tier", "allocation_divisor",
   "deployable_free_sol", "raw_amount_sol",
+  "calendar_captured_at", "calendar_balance_lamports", "available_limit_sol",
   "minimum_deploy_sol", "minimum_clamped", "explicit_override", "ledger_status",
   "exposure_ledger_revision", "block_code", "transaction_signatures",
 ]);
@@ -165,10 +168,12 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
   minDeployTokenAgeHours = 6,
   ageAwareSizingEnabled = true,
   firstExposureSizing = { enabled:true, tokenAgeHoursBelow:24, sizeMultiplier:0.5 },
+  youngLowMarketCapGuard, youngRepeatExposureCap, marketCapEvidence,
 } = {}) {
   const explicitOverride = explicitAmountSol !== null;
   const canonicalStatus = explicitOverride ? null : canonicalSizing?.status ?? null;
-  const canonicalAmountCents = explicitOverride ? null : exactCents(canonicalSizing?.amount_sol);
+  const calendar = !explicitOverride && canonicalSizing?.status === 'wallet_calendar_allocation';
+  const canonicalAmountCents = explicitOverride ? null : exactCents(calendar ? canonicalSizing.canonical_amount_sol : canonicalSizing?.amount_sol);
   const explicitAmountCents = explicitOverride ? exactCents(explicitAmountSol) : null;
   const minimumCents = exactCents(Math.max(0.1, deployAmountSol));
   const base = {
@@ -196,6 +201,8 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
     allocation_divisor: explicitOverride ? null : canonicalSizing?.allocation_divisor ?? null,
     deployable_free_sol: explicitOverride ? null : canonicalSizing?.deployable_free_sol ?? null,
     raw_amount_sol: explicitOverride ? null : canonicalSizing?.raw_amount_sol ?? null,
+    ...(calendar && { calendar_captured_at:canonicalSizing.calendar_captured_at,
+      calendar_balance_lamports:canonicalSizing.calendar_balance_lamports, available_limit_sol:canonicalSizing.available_limit_sol }),
     raw_adjusted_amount_sol: null,
     desired_adjusted_amount_sol: null,
     desired_adjusted_amount_cents: null,
@@ -271,6 +278,22 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
     multiplier_numerator: exactCents(multiplier),
   };
 
+  // Recomputed with fresh token info and the reconciled exposure count on
+  // each pre-sign read. No caller-provided market cap or rank age is trusted.
+  const cap = youngExposureDecision(youngRepeatExposureCap, {count:confirmedExposureCount, age:tokenAgeHours});
+  if (cap) {
+    classified.young_exposure_cap = cap.observed;
+    if (cap.block) return {...classified,status:'blocked',...cap.block};
+  }
+  if (['live','shadow'].includes(youngLowMarketCapGuard?.mode)) {
+    const at = Date.parse(marketCapEvidence?.receivedAt);
+    const valid = marketCapEvidence?.responseMint === base.base_mint && at <= authorizedMs && authorizedMs-at <= MAX_AGE_EVIDENCE_MS;
+    const decision = youngEntryDecision(youngLowMarketCapGuard, {count:confirmedExposureCount,age:tokenAgeHours,
+      marketCap:valid ? marketCapEvidence.marketCap : null,observedAt:valid ? marketCapEvidence.receivedAt : null});
+    classified.young_entry = decision.observed;
+    if (decision.block) return {...classified,status:'blocked',...decision.block};
+  }
+
   if (minimumCents === null) return { ...classified, status: "blocked", block_code: "sizing_config_invalid" };
   if (explicitOverride) {
     if (explicitAmountCents === null) return { ...classified, status: "blocked", block_code: "explicit_amount_invalid" };
@@ -298,7 +321,7 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
     return { ...classified, status: "blocked", block_code: "canonical_amount_invalid" };
   }
 
-  if (ageAwareSizingEnabled === false && classified.multiplier === 1) {
+  if (!calendar && ageAwareSizingEnabled === false && classified.multiplier === 1) {
     return {
       ...classified,
       status: "canonical_passthrough",
@@ -313,13 +336,18 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
   }
 
   // Never undo risk reduction by clamping up. Downstream admission enforces minimum.
-  const adjustedCents = Math.floor(canonicalAmountCents * classified.multiplier_numerator / 100);
+  const desiredCents = Math.floor(canonicalAmountCents * classified.multiplier_numerator / 100);
+  // Apply the discount to the fixed slot once, then enforce free SOL. A
+  // smaller free balance must not halve an already affordable half slot.
+  const availableCents = calendar ? exactCents(canonicalSizing.available_limit_sol) : canonicalAmountCents;
+  if (availableCents == null) return blocked('canonical_amount_invalid');
+  const adjustedCents = Math.min(desiredCents, availableCents);
   return {
     ...classified,
-    status: "age_adjusted",
+    status: calendar && !reduce ? "canonical_passthrough" : "age_adjusted",
     raw_adjusted_amount_sol: canonicalAmountCents * classified.multiplier / 100,
-    desired_adjusted_amount_sol: adjustedCents / 100,
-    desired_adjusted_amount_cents: adjustedCents,
+    desired_adjusted_amount_sol: desiredCents / 100,
+    desired_adjusted_amount_cents: desiredCents,
     adjusted_amount_sol: adjustedCents / 100,
     adjusted_amount_cents: adjustedCents,
     adjusted_amount_lamports: adjustedCents * LAMPORTS_PER_CENT,
@@ -355,7 +383,7 @@ export function recomputeFinalBaseMintAgePolicy(canonicalSizing, options = {}, p
   });
 }
 
-export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, capturedAt = new Date().toISOString()) {
+export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, capturedAt = new Date().toISOString(), baselineReader = readWalletBaseline) {
   const minimumDeploySol = Math.max(0.1, sizingConfig.deployAmountSol);
   const base = {
     amount_sol: null,
@@ -383,9 +411,12 @@ export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, c
   };
 
   const activeTierEnabled = sizingConfig.activePositionTierSizingEnabled;
+  let fixed;
+  try { fixed = fixedSlotSettings(sizingConfig.fixedSlotAllocation).enabled; }
+  catch { return { ...base, status:'blocked', block_code:'sizing_config_invalid' }; }
   const validMode = isValidDeploySizingMode(activeTierEnabled, sizingConfig.maxPositions);
   if (!validNumber(sizingConfig.maxPositions, { positive: true, integer: true }) ||
-      !validMode ||
+      !validMode || sizingConfig.entryPolicyInvalid || (fixed && activeTierEnabled) ||
       !validNumber(sizingConfig.gasReserve) ||
       !validNumber(sizingConfig.maxDeployAmount, { positive: true }) ||
       !validNumber(sizingConfig.deployAmountSol, { positive: true })) {
@@ -395,7 +426,7 @@ export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, c
   const wallet = typeof walletBalance?.wallet === "string" ? walletBalance.wallet.trim() : "";
   const capturedAtMs = Date.parse(capturedAt);
   try {
-    if (!wallet || walletBalance?.error || !validNumber(walletBalance?.sol)) throw new Error("wallet");
+    if (!wallet || walletBalance?.error || !validNumber(walletBalance?.sol) || !Number.isFinite(capturedAtMs)) throw new Error("wallet");
     assertCompletePositionScan(positionScan, wallet, capturedAtMs, { requireExposureIdentity: true });
   } catch (error) {
     const message = error.message || "";
@@ -410,6 +441,31 @@ export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, c
   }
 
   const activePositions = positionScan.positions.length;
+  if (fixed) {
+    const snapshot = baselineReader(wallet,capturedAtMs);
+    if (snapshot?.wallet !== wallet || !Number.isSafeInteger(snapshot.lamports) || snapshot.lamports < 0 ||
+        !(Date.parse(snapshot.captured_at) <= capturedAtMs)) {
+      return {...base,status:'blocked',block_code:'wallet_calendar_unavailable'};
+    }
+    // RPC callers pass the original integer. Round only the legacy SOL input
+    // back to lamports (e.g. 4.14 * 1e9 can be 4,139,999,999.9999995).
+    const balance = walletBalance.sol_lamports ?? Math.round(walletBalance.sol*1e9);
+    if (!Number.isSafeInteger(balance) || balance < 0 || Math.abs(balance-walletBalance.sol*1e9)>501) {
+      return {...base,status:'blocked',block_code:'wallet_balance_invalid'};
+    }
+    const free = Math.max(0,balance-Math.ceil(sizingConfig.gasReserve*1e9));
+    const slotCents = Math.floor(snapshot.lamports / sizingConfig.maxPositions / LAMPORTS_PER_CENT);
+    const capCents = exactCents(sizingConfig.maxDeployAmount) ?? Math.floor(sizingConfig.maxDeployAmount*100);
+    const canonical = Math.min(slotCents,capCents);
+    const available = Math.floor(free/LAMPORTS_PER_CENT);
+    const amount = Math.min(canonical,available)/100;
+    const allocation = {...base,status:'wallet_calendar_allocation',allocation_tier:'wallet_calendar',
+      allocation_divisor:sizingConfig.maxPositions,calendar_balance_lamports:snapshot.lamports,
+      calendar_captured_at:snapshot.captured_at,raw_amount_sol:snapshot.lamports/1e9/sizingConfig.maxPositions,
+      canonical_amount_sol:canonical/100,available_limit_sol:available/100,deployable_free_sol:free/1e9,amount_sol:amount};
+    return amount < minimumDeploySol
+      ? {...allocation,status:'blocked',amount_sol:null,block_code:'canonical_amount_below_minimum'} : allocation;
+  }
   const deployableFreeSol = Math.max(0, walletBalance.sol - sizingConfig.gasReserve);
   const allocationTier = activeTierEnabled
     ? activePositions < 4 ? "bootstrap_quarter" : "retained_capital"
@@ -436,6 +492,8 @@ export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, c
 
 export function sizingConfigFrom(config) {
   return {
+    fixedSlotAllocation: config.screening?.fixedSlotAllocation,
+    entryPolicyInvalid: config.screening?.entryPolicyInvalid,
     activePositionTierSizingEnabled: config.risk.activePositionTierSizingEnabled,
     maxPositions: config.risk.maxPositions,
     maxDeployAmount: config.risk.maxDeployAmount,
@@ -445,4 +503,18 @@ export function sizingConfigFrom(config) {
     positionSizePct: config.management.positionSizePct,
     minDeployTokenAgeHours: config.risk.minDeployTokenAgeHours,
   };
+}
+
+export function calendarSizingCurrent(sizing, wallet, now = Date.now(), read = readWalletBaseline) {
+  if (sizing.status !== 'wallet_calendar_allocation') return true;
+  const latest = read(wallet,now);
+  return latest?.wallet === wallet && latest.captured_at === sizing.calendar_captured_at &&
+    latest.lamports === sizing.calendar_balance_lamports;
+}
+
+export function youngEntryCurrent(policy, rule, now = Date.now()) {
+  if (rule?.mode !== 'live' || policy.exposure_classification === 'repeat' || policy.token_age_hours >= rule.tokenAgeHoursBelow) return true;
+  const check=policy.young_entry, at=Date.parse(check?.guard_young_mcap_at);
+  return check?.guard_young_first === true && check.guard_young_low_mcap_hit === false &&
+    check.guard_young_mcap_usd >= rule.marketCapUsdBelow && at<=now && now-at<=MAX_AGE_EVIDENCE_MS;
 }

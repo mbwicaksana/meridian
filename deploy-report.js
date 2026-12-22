@@ -11,6 +11,8 @@ export function buildDeploySizingReportDetails(result) {
   const multiplier = Number(policy.multiplier);
   const finalAmount = result?.amount_y ?? policy.adjusted_amount_sol;
 
+  if (policy.explicit_override) return null;
+
   if (
     !["first", "repeat"].includes(classification)
     || !Number.isFinite(Number(sizing.deployable_free_sol))
@@ -23,8 +25,11 @@ export function buildDeploySizingReportDetails(result) {
   }
 
   return [
-    `First/repeat: ${classification} | Deployable: ${formatAmount(sizing.deployable_free_sol)} SOL | Divisor: ${formatAmount(sizing.allocation_divisor)}`,
-    `Canonical: ${formatAmount(policy.canonical_amount_sol)} SOL | Multiplier: ${formatAmount(multiplier * 100, 4)}% | Final deploy: ${formatAmount(finalAmount)} SOL`,
+    sizing.status === 'wallet_calendar_allocation'
+      ? `First/repeat: ${classification} | Wallet Calendar: ${formatAmount(sizing.calendar_balance_lamports / 1e9)} SOL / ${sizing.allocation_divisor} slots (${sizing.calendar_captured_at}) | Free after gas: ${formatAmount(sizing.deployable_free_sol)} SOL`
+      : `First/repeat: ${classification} | Deployable: ${formatAmount(sizing.deployable_free_sol)} SOL | Divisor: ${formatAmount(sizing.allocation_divisor)}`,
+    `Canonical: ${formatAmount(policy.canonical_amount_sol)} SOL | Multiplier: ${formatAmount(multiplier * 100, 4)}% | Final deploy: ${formatAmount(finalAmount)} SOL` +
+      (policy.calendar_captured_at && finalAmount < policy.desired_adjusted_amount_sol ? ' (limited by free SOL)' : ''),
   ].join("\n");
 }
 

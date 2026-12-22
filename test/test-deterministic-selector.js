@@ -37,6 +37,14 @@ test('a preferred pool, even when requested exactly, cannot bypass the configure
   }
 });
 
+test('OKX off ignores positive flags in a candidate even for exact opportunities',()=>{
+  const settings={screening:{...screening,source:'gmgn',okxFilterEnabled:false,requireOkxRiskCheck:true,blockOkxRugpull:true},gmgn:{athFilterPct:-15}};
+  const flagged=candidate(a,1.5,{is_wash:true,is_rugpull:true,price_vs_ath_pct:85});
+  const opportunity={candidate_pool:a,candidate_base_mint:a};
+  assert.equal(choose([flagged],{settings,opportunity}).selected_pool,a);
+  assert.equal(choose([{...flagged,price_vs_ath_pct:86}],{settings,opportunity}).selected_pool,null);
+});
+
 test('custom R and B share a boundary; priority is half open and cannot override rejection', () => {
   const settings={screening:{...screening,matureTokenRiskMinAgeHours:72,highBaseFeeMinPct:3,
     poolVolumeActiveTvlBoundaryPct:40,feeActiveTvlPriorityMinPct:0.8,feeActiveTvlPriorityMaxPct:1.5}};

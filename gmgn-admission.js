@@ -361,9 +361,9 @@ export function createGmgnAdmission({ rootDir, partition, clock, random = Math.r
           const rejection = blocked(s);
           if (rejection) { s.queue = s.queue.filter(q => q.id !== id); return { rejection }; }
           if (expectedEpoch !== undefined && expectedEpoch !== s.cooldown_epoch) return { rejection: error('gmgn_admission_superseded') };
-          // Optional post-deploy telemetry never queues ahead of trading or takes a recovery probe.
+          // Optional telemetry never queues ahead of trading or takes a recovery probe.
           const wait = Math.max(s.spacing, s.age === null ? 0 : minDelayMs - s.age, (weight - s.tokens) * 250, 0);
-          if (caller === 'volume_shadow' && (s.active || s.queue.length || s.recovery || wait > 0)) {
+          if ((caller === 'volume_shadow' || caller === 'price_shadow') && (s.active || s.queue.length || s.recovery || wait > 0)) {
             return { rejection: error('gmgn_admission_busy') };
           }
           let ticket = s.queue.find(q => q.id === id);

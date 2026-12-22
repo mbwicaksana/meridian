@@ -29,7 +29,7 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
   const mocks = {
     "../config.js": { config },
     "../pool-entry-policy.js": entryPolicy,
-    '../guard-evidence.js': guardEvidence,
+    '../guard-evidence.js': {...guardEvidence,...overrides.guards},
     '../token-entry-risk.js': entryRisk,
     "../volume-shadow.js": volumes,
     "../entry-tightening.js": entryChecks,
@@ -44,7 +44,7 @@ async function fixture(discover = async () => ({ total: 0, pools: [] }), overrid
       assertGmgnAvailable: async () => { state.gate++; if (state.blocked) throw banned(); await overrides.gate?.(state.gate); return { cooldown_epoch: state.epoch }; },
       discoverGmgnPools: async options => { state.calls.push(options); const epoch = state.epoch; return { ...await discover(options, state, config), cooldown_epoch: epoch }; },
     },
-    "./dlmm.js": { getMyPositions: async () => ({ positions: [] }) },
+    "./dlmm.js": { getMyPositions: async () => ({ positions: [], wallet:overrides.wallet }) },
     "./okx.js": { getAdvancedInfo: overrides.advanced || (async () => null), getPriceInfo: async () => null,
       getClusterList: async () => [], getRiskFlags: async () => null },
     "crypto": { default: {} },
@@ -99,6 +99,38 @@ test("cron/manual/opportunity/force-fresh honor ban even with a warm cache", asy
 const reviewCandidate = { pool: "review-pool", name: "SYN", base: { mint: "review-mint" }, tvl: 10000,
   volatility: 3, bin_step: 100, gmgn_score: 10, fee_active_tvl_ratio: 1 };
 
+test('disabled OKX skips all provider reads and stale flags but still enforces ATH and the dev blocklist',async()=>{
+  const pools=[{...reviewCandidate,price_vs_ath_pct:85,is_wash:true,is_rugpull:true},
+    {...reviewCandidate,pool:'high',price_vs_ath_pct:85.1}, {...reviewCandidate,pool:'missing'},
+    {...reviewCandidate,pool:'banned',dev:'blocked',price_vs_ath_pct:70}];
+  let calls=0;
+  const {api,config}=await fixture(async()=>({total:pools.length,pools}),{realOkx:true,fetch:async()=>{calls++;throw Error('unexpected OKX request');}});
+  Object.assign(config.screening,{okxFilterEnabled:false,requireOkxRiskCheck:true,blockOkxRugpull:true,athFilterPct:-15});
+  const result=await api.getTopCandidates();
+  assert.equal(calls,0);
+  assert.deepEqual(Array.from(result.candidates,p=>p.pool),['review-pool']);
+  assert.equal(result.candidates[0].risk_coverage,'disabled');
+  assert.equal(result.candidates[0].is_wash,null);
+  assert.equal(result.candidates[0].is_rugpull,null);
+  config.screening.okxFilterEnabled=true;
+  assert.throws(()=>api.assertCandidateGenerationCurrent(result,{cooldown_epoch:0}),{code:'deferred_superseded'});
+});
+
+test('a capped young mint frees the shortlist slot before truncation even at a different pool', async()=>{
+  const pools=[{...reviewCandidate,gmgn_score:1000,mint_created_at_ms:Date.now()-7*3600000},
+    {...reviewCandidate,pool:'other',base:{mint:'next'},mint_created_at_ms:Date.now()-8*3600000}];
+  let reads=0;
+  const {api,config}=await fixture(async()=>({total:2,pools}),{wallet:'active',guards:{
+    createScreenExposureReader:owner=>{assert.equal(owner,'active');reads++;return ({baseMint})=>({
+      migration_status:'complete',confirmed_exposure_count:baseMint==='review-mint'?10:9});}
+  }});
+  Object.assign(config.screening,guardSettings({youngRepeatExposureCap:{mode:'live'}}));
+  const result=await api.getTopCandidates({limit:1});
+  assert.equal(result.candidates[0].pool,'other');assert.equal(reads,1);
+  assert.match(result.all_filtered[0].reason,/10\/10 confirmed exposures/);
+  assert.equal(result.candidates[0].guard_observation.guard_cap_confirmed_before,9);
+});
+
 test('weak fee rejection frees the shortlist slot and policy edits invalidate the generation', async()=>{
   const pools=[{...reviewCandidate,timeframe:'30m',fee_active_tvl_ratio:.49,organic_score:69,gmgn_score:1000},
     {...reviewCandidate,pool:'other',timeframe:'30m',fee_active_tvl_ratio:.5,organic_score:69,base:{mint:'other-mint'}}];
@@ -111,6 +143,17 @@ test('weak fee rejection frees the shortlist slot and policy edits invalidate th
   const next=await api.getTopCandidates({limit:1});
   assert.equal(next.candidates[0].pool,'other');
   assert.match(next.all_filtered[0].reason,/Weak fee/);
+});
+
+test('unavailable live price defers just the qualifying pool, preserving the next shortlist slot',async()=>{
+  const first={...reviewCandidate,timeframe:'30m',fee_pct:1,active_tvl:20000,gmgn_token_info_bundler_pct:25,gmgn_score:1000};
+  const pools=[first,{...reviewCandidate,pool:'other',base:{mint:'other'}}];
+  const {api,config}=await fixture(async()=>({total:2,pools}));
+  Object.assign(config.screening,guardSettings({entryRiskGuard:{mode:'live'}}));
+  const result=await api.getTopCandidates({limit:1});
+  assert.equal(result.candidates[0].pool,'other');assert.match(result.all_filtered[0].reason,/defer/);
+  first.fee_pct=1.1;
+  assert.equal((await api.getTopCandidates({limit:1,forceFresh:true})).candidates[0].pool,first.pool);
 });
 
 test('only live 30m needs screening candles, and a failed priority candidate frees a shortlist slot',async()=>{

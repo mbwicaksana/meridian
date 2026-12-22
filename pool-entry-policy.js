@@ -25,12 +25,19 @@ function metric(value) {
 }
 
 export function poolEntryMetrics(detail, tokenAgeHours, baseFeePct) {
+  const change = detail?.pool_price_change_pct;
+  // Preserve the signed, unrounded 30m discovery field with its own identity.
+  // The standard candidate price_change_pct can be token-wide or 5m.
+  const price = (typeof change === 'number' || (typeof change === 'string' && change.trim())) && Number.isFinite(Number(change))
+    ? {pool:detail.pool_address,mint:detail.token_x?.address,quote:detail.token_y?.address,
+      value:Number(change),observedAt:detail.volumeObservedAt ?? new Date().toISOString()} : null;
   return {
     volume_window: metric(detail?.volume),
     active_tvl: metric(detail?.active_tvl),
     token_age_hours: metric(tokenAgeHours),
     fee_pct: metric(baseFeePct ?? detail?.pool_config?.base_fee_pct ?? detail?.base_fee_pct ?? detail?.fee_pct),
     fee_active_tvl_ratio: metric(detail?.fee_active_tvl_ratio),
+    ...(price && {meteora_price_30m:price}),
     timeframe: '30m',
   };
 }

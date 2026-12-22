@@ -18,6 +18,8 @@ import { formatGmgnScreeningStatus, gmgnDeferredStatus } from "./gmgn-screening-
 import { formatGmgnCandidateForPrompt } from "./tools/gmgn.js";
 import { config, reloadManagementConfig } from "./config.js";
 import { resolveDeploySizing, sizingConfigFrom } from "./deploy-sizing.js";
+import { WALLET_CALENDAR_FILE, readWalletBaseline } from './wallet-snapshots.js';
+import { createDailyLossObserver } from './daily-loss-shadow.js';
 import { getPerformanceSummary, listPerformancePending } from "./lessons.js";
 import { executeTool, registerCronRestarter } from "./tools/executor.js";
 import { buildScreeningCron } from "./screening-schedule.js";
@@ -36,7 +38,7 @@ import {
   createLiveMessage,
 } from "./telegram.js";
 import { generateBriefing } from "./briefing.js";
-import { buildPortfolioSnapshot, formatPortfolioReport, validatePortfolioSnapshot, partialPortfolioReport } from "./portfolio-report.js";
+import { assertCompletePositionScan, buildPortfolioSnapshot, formatPortfolioReport, validatePortfolioSnapshot, partialPortfolioReport } from "./portfolio-report.js";
 import { getLastBriefingDate, setLastBriefingDate, getPortfolioReportSnapshot, setPortfolioReportSnapshot, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPendingCloseTrigger, updateLowestPnlObservation, updatePnlAndCheckExits, pruneClosedPositions, trackPosition, repairTrackedDeployMetadata, confirmPeak, confirmPeakV215, evaluateTrailingExitV215, evaluateDirectTPV215, migrateLegacyPeaks, clearCloseIntent, registerExitSignal, registerStopLossObservation, isClaimCooldownActive, claimCooldownRemaining, mutateFarBelowWatch, readValidatedFarBelowWatch, FAR_BELOW_STATE_DEFAULTS } from "./state.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getActiveBaseMintCooldowns, flushSnapshotsToDisk } from "./pool-memory.js";
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
@@ -230,8 +232,15 @@ if (isMain) {
   log('startup', `Close priority (micro-lamports/CU): ${JSON.stringify(config.management.adaptiveClosePriorityFee)}`);
   const s = config.screening;
   log("startup", `Pool entry: R=${s.matureTokenRiskGuardEnabled} B=${s.highBaseFeeGuardEnabled} feePriority[${s.feeActiveTvlPriorityMinPct},${s.feeActiveTvlPriorityMaxPct})=${s.feeActiveTvlPriorityEnabled} fee/active-TVL=${s.minFeeActiveTvlRatio}..${s.maxFeeActiveTvlRatio}% age=${s.matureTokenRiskMinAgeHours}h boundary=${s.poolVolumeActiveTvlBoundaryPct}% baseFee=${s.highBaseFeeMinPct}%`);
+  log("startup", `OKX entry filter: ${s.okxFilterEnabled === false ? "off" : "on"} | ATH limit: ${s.athFilterPct ?? "off"}`);
+  if (s.fixedSlotAllocation.enabled) {
+    let baseline;
+    try { baseline = readWalletBaseline(getWalletAddress()); } catch { /* admission verifies wallet identity */ }
+    log('startup', `Wallet Calendar sizing: ${baseline ? `${baseline.lamports / 1e9} SOL at ${baseline.captured_at}` : 'unavailable'} | slots=${config.risk.maxPositions} cap=${config.risk.maxDeployAmount} SOL gas=${config.management.gasReserve} SOL`);
+  }
   log("startup", `Volume ratios: ${JSON.stringify(s.volumeRatioPolicy)} firstExposure=${JSON.stringify(s.firstExposureSizing)} invalid=${s.entryPolicyInvalid}`);
   log('startup', `Entry guards: ${JSON.stringify(Object.fromEntries(GUARD_KEYS.map(k=>[k,s[k]])))}`);
+  log('startup', `Trailing: enabled=${config.management.trailingTakeProfit} initial=${config.management.trailingTriggerPct}% ageBasedTrailing=${JSON.stringify(config.management.ageBasedTrailing)} drop=${config.management.trailingDropPct}%`);
   log("startup", `Model: ${process.env.LLM_MODEL || "MiMo-V2.5"}`);
   log("startup", `Positive-exit authority=2.1.15 confirm_ticks=${config.pnl?.confirmTicks ?? 2} sanity_limit=${config.management?.pnlSanityMaxDiffPct ?? 5}pp meteora_cache_ttl=${config.pnl?.depositCacheTtlSec ?? 60}s dynamic_ttl=${config.pnl?.dynamicCacheTtlEnabled ? "on" : "off"}/${config.pnl?.dynamicCacheTtlMinSec ?? 15}s refresh_cooldown=${POSITIVE_EXIT_REFRESH_COOLDOWN_MS / 1000}s grace_ticks=${config.pnl?.positiveExitGraceTicks ?? 3} deposits_missing_fallback=${config.pnl?.depositsMissingFallbackEnabled ? "on" : "off"} bin_spike_filter=${config.pnl?.binSpikeFilterEnabled ? "on" : "off"}/${config.pnl?.binSpikeJumpThresholdPct ?? 5}%`);
   ensureAgentId();
@@ -286,27 +295,41 @@ import {getPrimaryRpcConnection as flipRpc} from './tools/rpc.js';
 const flipEvidence=new Map();
 const observeEarlyYield = createYieldObserver(logSnapshot);
 const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletSnapshots({
-  file: new URL("./wallet-snapshots.json", import.meta.url),
+  file: WALLET_CALENDAR_FILE,
   observe: async () => {
-    if (_entryBusy || walletWriter.busy || config.dryRun) return { status: "unavailable" };
+    if (_entryBusy || walletWriter.busy || config.dryRun || process.env.DRY_RUN==='true') return { status: "unavailable" };
     _entryBusy = true;
     try {
       const before = await getMyPositions({ force: true, silent: true });
-      if (before.complete !== true || !Array.isArray(before.positions)) return { status: "unavailable" };
-      if (before.positions.length) return { status: "open_positions" };
       const wallet = getWalletAddress();
+      assertCompletePositionScan(before,wallet,Date.now());
+      if (before.protection_only) return {status:'unavailable'};
+      if (before.positions.length) return { status: "open_positions" };
+      if (getLiveReservationSummary({wallet,create:false}).attempts.length || getTrackedPositions(true,wallet).length) return {status:'unavailable'};
       const { PublicKey } = await import("@solana/web3.js");
       const { getPrimaryRpcConnection } = await import("./tools/rpc.js");
       const lamports = await getPrimaryRpcConnection().getBalance(new PublicKey(wallet), "finalized");
       const after = await getMyPositions({ force: true, silent: true });
       if (walletWriter.busy) return { status: "unavailable" };
-      if (after.complete !== true || !Array.isArray(after.positions) || after.wallet !== wallet || before.wallet !== wallet) return { status: "unavailable" };
+      assertCompletePositionScan(after,wallet,Date.now());
+      if (after.protection_only || getWalletAddress()!==wallet) return {status:'unavailable'};
       if (after.positions.length) return { status: "open_positions" };
+      if (getLiveReservationSummary({wallet,create:false}).attempts.length || getTrackedPositions(true,wallet).length) return {status:'unavailable'};
       return { status: "ready", wallet, lamports };
     } finally { _entryBusy = false; }
   },
 });
 setInterval(() => walletSnapshotTick().catch(() => log("wallet_snapshot", "Snapshot storage unavailable")), 30000).unref();
+if (isMain) {
+  const observeLoss = createDailyLossObserver({getWallet:getWalletAddress,getTracked:getTrackedPositions,
+    emit:logSnapshot,notify:sendMessage});
+  const tick = () => {
+    if (process.env.DRY_RUN!=='true' && !config.dryRun && !walletWriter.busy && !walletWriter.emergency) void observeLoss(config.screening.dailyRealizedLossLimit)
+      .catch(()=>log('entry_shadow','Daily SOL observation unavailable'));
+  };
+  setInterval(tick,60_000).unref();
+  tick();
+}
 let _pollTriggeredAt = 0; // epoch ms — cooldown for poller-triggered management
 let _smartWalletRefreshRetryTimer = null;
 let _portfolioReportBusy = false;
@@ -782,7 +805,8 @@ export function buildTriggerSnapshot(position, action = null, trackedOverride = 
     trigger_peak_pnl_pct: position.tracked_peak_pnl_pct ?? tracked?.peak_pnl_pct ?? null,
     trigger_pending_peak_pnl_pct: tracked?.pending_peak_pnl_pct ?? null,
     trigger_pending_peak_confirm_count: tracked?.pending_peak_confirm_count ?? null,
-    trigger_trailing_active: !!position.trailing_active,
+    trigger_trailing_active: tracked?.trailing_active ?? !!position.trailing_active,
+    trigger_trailing_trigger_pct: position.trailing_trigger_pct ?? null,
     trigger_trailing_stop_pnl_pct: position.trailing_stop_pnl_pct ?? null,
     trigger_active_bin: position.active_bin ?? null,
     trigger_lower_bin: position.lower_bin ?? null,
@@ -1507,9 +1531,10 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
       return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: "below_deploy_admission" });
     }
     const deployAmount = sizing.amount_sol;
-    const sizingMode = sizing.status === "active_position_tier_allocation" ? "active-position tier" : "remaining slots";
+    const sizingMode = sizing.status === 'wallet_calendar_allocation' ? 'Wallet Calendar' : sizing.status === "active_position_tier_allocation" ? "active-position tier" : "remaining slots";
     const sizingDiagnostic = `Sizing mode: ${sizingMode} | ${sizing.allocation_tier} (divisor ${sizing.allocation_divisor})`;
-    log("cron", `Deploy sizing diagnostic: ${sizing.status}, ${deployAmount} SOL (wallet: ${currentBalance.sol} SOL, active positions: ${sizing.active_positions}, reserved slots: ${sizing.reserved_position_slots}, tier: ${sizing.allocation_tier}, divisor: ${sizing.allocation_divisor}, deployable free: ${sizing.deployable_free_sol} SOL, canonical amount: ${sizing.canonical_amount_sol} SOL)`);
+    log("cron", `Deploy sizing diagnostic: ${sizing.status}, ${deployAmount} SOL (wallet: ${currentBalance.sol} SOL, active positions: ${sizing.active_positions}, reserved slots: ${sizing.reserved_position_slots}, tier: ${sizing.allocation_tier}, divisor: ${sizing.allocation_divisor}, deployable free: ${sizing.deployable_free_sol} SOL, canonical amount: ${sizing.canonical_amount_sol} SOL)` +
+      (sizing.calendar_captured_at ? ` Calendar: ${sizing.calendar_balance_lamports/1e9} SOL at ${sizing.calendar_captured_at}` : ''));
 
     // Fetch top candidates via shared discovery cache, then recon each sequentially with a small delay to avoid 429s
     const topCandidates = await getTopCandidates({ limit: 10, consumer: "screening", forceFresh: Boolean(opportunityTrigger) }).catch((e) => ({ _error: e }));
@@ -1637,7 +1662,7 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
         pool.is_rugpull != null ? `rugpull=${pool.is_rugpull ? "YES" : "NO"}` : null,
         pool.is_wash != null ? `wash=${pool.is_wash ? "YES" : "NO"}` : null,
       ].filter(Boolean).join(", ");
-      const okxUnavailable = !okxParts && pool.price_vs_ath_pct == null;
+      const okxUnavailable = config.screening.okxFilterEnabled !== false && !okxParts && pool.price_vs_ath_pct == null;
 
       const okxTags = [
         pool.smart_money_buy    ? "smart_money_buy"    : null,
@@ -2622,8 +2647,10 @@ function getLoneCandidateSkipReason({ pool, sw, n, ti } = {}) {
     : (Number.isFinite(jupFee) ? jupFee : gmgnFee);
   const top10Pct = Number(tokenInfo.audit?.top_holders_pct ?? pool.gmgn_token_info_top10_pct ?? pool.gmgn_top10_holder_pct);
   const botPct = Number(tokenInfo.audit?.bot_holders_pct ?? pool.gmgn_bot_degen_pct);
-  if (pool.is_wash) return "wash trading was flagged";
-  if (pool.is_rugpull && smartWalletCount === 0) return "rugpull risk was flagged and no smart wallets offset it";
+  if (config.screening.okxFilterEnabled !== false) {
+    if (pool.is_wash) return "wash trading was flagged";
+    if (pool.is_rugpull && smartWalletCount === 0) return "rugpull risk was flagged and no smart wallets offset it";
+  }
   if (pool.is_pvp && smartWalletCount === 0) return "PVP symbol conflict and no smart-wallet confirmation";
   if (Number.isFinite(globalFeesSol) && globalFeesSol < config.screening.minTokenFeesSol) {
     return `token fees ${globalFeesSol} SOL below minimum ${config.screening.minTokenFeesSol} SOL`;
@@ -2684,6 +2711,8 @@ function formatWalletStatus(wallet, positions) {
   const sizing = resolveDeploySizing(wallet, positions, sizingConfigFrom(config));
   const sizingLine = sizing.status === "blocked"
     ? `Next deploy: blocked (${sizing.block_code})`
+    : sizing.status === 'wallet_calendar_allocation'
+    ? `Wallet Calendar: ${sizing.calendar_balance_lamports/1e9} SOL / ${sizing.allocation_divisor} slots | Base: ${sizing.canonical_amount_sol} SOL | Next deploy up to ${sizing.amount_sol} SOL`
     : `Next deploy amount: ${sizing.amount_sol} SOL (${sizing.allocation_tier}; divisor ${sizing.allocation_divisor})`;
   const hive = isHiveMindEnabled() ? "on" : "off";
   return [
@@ -2697,6 +2726,8 @@ function formatWalletStatus(wallet, positions) {
 }
 
 function formatConfigSnapshot() {
+  const age = config.management.ageBasedTrailing;
+  const cap = config.screening.youngRepeatExposureCap;
   const repeatDeployCooldownSummary = [
     "Repeat deploy cooldown: deprecated/no-op",
     `${config.management.repeatDeployCooldownEnabled ? "enabled" : "disabled"} legacy key`,
@@ -2718,7 +2749,9 @@ function formatConfigSnapshot() {
       : `Downside cap: on | max realized downside coverage ${config.strategy.maxDownsideCoveragePct}%`,
     `Deploy: ${config.management.deployAmountSol} SOL | gasReserve: ${config.management.gasReserve} | maxPositions: ${config.risk.maxPositions}`,
     `Stop loss: ${config.management.stopLossPct}% | take profit: ${config.management.takeProfitPct}%`,
-    `Trailing: ${config.management.trailingTakeProfit ? "on" : "off"} | trigger ${config.management.trailingTriggerPct}% | drop ${config.management.trailingDropPct}%`,
+    `Trailing: ${config.management.trailingTakeProfit ? "on" : "off"} | trigger ${config.management.trailingTriggerPct}%` +
+      (age.mode==='live' ? ` → ${age.triggerPct}% at ${age.afterMinutes}m` : '') + ` | drop ${config.management.trailingDropPct}%`,
+    `Young mint exposure cap: ${cap.mode} | ${cap.maxConfirmedExposures} confirmed entries before ${cap.tokenAgeHoursBelow}h`,
     `Smart-wallet refresh: ${config.smartWalletRefresh.enabled ? "on" : "off"} | every ${config.smartWalletRefresh.cronHours}h | max pools ${config.smartWalletRefresh.maxPools}`,
     `OOR close: ${config.management.outOfRangeWaitMinutes}m | bad-outcome cooldown: fixed 3x LOW_YIELD/OOR closes -> 6h (pool+token) | legacy stored keys ${config.management.oorCooldownTriggerCount}x / ${config.management.oorCooldownHours}h deprecated/no-op for this path`,
     repeatDeployCooldownSummary,
@@ -3477,7 +3510,7 @@ async function telegramHandler(msg) {
         `✅ Deployed ${candidate.name}`,
         `Pool: ${candidate.pool}`,
         `Amount: ${deployAmount} SOL`,
-        `Sizing mode: ${sizing.status === "active_position_tier_allocation" ? "active-position tier" : "remaining slots"} (${sizing.allocation_tier}; divisor ${sizing.allocation_divisor})`,
+        `Sizing mode: ${sizing.status === 'wallet_calendar_allocation' ? 'Wallet Calendar' : sizing.status === "active_position_tier_allocation" ? "active-position tier" : "remaining slots"} (${sizing.allocation_tier}; divisor ${sizing.allocation_divisor})`,
         coverage,
         `Position: ${result.position || "n/a"}`,
         result.txs?.length ? `Tx: ${result.txs[0]}` : null,

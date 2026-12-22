@@ -1,18 +1,19 @@
 import { ENTRY_DEFAULTS, volumeActiveTvlPct } from "./pool-entry-policy.js";
 import { initialVolumeShadow, volumePolicy, VOLUME_SHADOW_KEYS } from "./volume-shadow.js";
 import { guardSettings, GUARD_KEYS, GUARD_OBSERVED_KEYS } from './entry-guards.js';
+import { fixedSlotSettings } from './wallet-snapshots.js';
 
 const SCREENING_THRESHOLD_KEYS = Object.freeze([
   ...GUARD_KEYS,
   "matureTokenRiskGuardEnabled", "highBaseFeeGuardEnabled", "feeActiveTvlPriorityEnabled",
-  "volumeRatioShadowEnabled", "volumeRatioPolicy", "firstExposureSizing", ...Object.keys(ENTRY_DEFAULTS),
+  "volumeRatioShadowEnabled", "volumeRatioPolicy", "firstExposureSizing", "fixedSlotAllocation", ...Object.keys(ENTRY_DEFAULTS),
   "source", "excludeHighSupplyConcentration", "minFeeActiveTvlRatio", "maxFeeActiveTvlRatio",
   "minTvl", "maxTvl", "minVolume", "minPoolVolume", "stopLossCooldownMinutes", "minOrganic", "minQuoteOrganic", "minHolders",
   "minMcap", "maxMcap", "minBinStep", "maxBinStep", "minVolatility", "maxVolatility",
   "timeframe", "category", "minTokenFeesSol", "avoidPvpSymbols", "blockPvpSymbols",
   "maxBundlePct", "maxBotHoldersPct", "maxTop10Pct", "allowedLaunchpads", "blockedLaunchpads",
   "minTokenAgeHours", "maxTokenAgeHours", "athFilterPct", "loneCandidateMinDegen",
-  "requireOkxRiskCheck", "blockOkxRugpull",
+  "okxFilterEnabled", "requireOkxRiskCheck", "blockOkxRugpull",
 ]);
 
 const GMGN_THRESHOLD_KEYS = Object.freeze([
@@ -88,6 +89,10 @@ function pickThresholds(source, keys) {
   const picked = {};
   for (const key of keys) {
     const value = source?.[key];
+    if (key === 'fixedSlotAllocation') {
+      if (value?.enabled) picked[key] = fixedSlotSettings(value);
+      continue;
+    }
     if (GUARD_KEYS.includes(key)) {
       if (value != null && value.mode !== 'off') picked[key] = guardSettings({[key]:value})[key];
       continue;
@@ -252,7 +257,7 @@ export function cloneFilterSnapshot(snapshot) {
     return null;
   }
   const {volumeRatioPolicy: policy, firstExposureSizing: first} = cloned.thresholds.screening;
-  try { guardSettings(cloned.thresholds.screening); } catch { return null; }
+  try { guardSettings(cloned.thresholds.screening); fixedSlotSettings(cloned.thresholds.screening.fixedSlotAllocation); } catch { return null; }
   if (GUARD_OBSERVED_KEYS.some(k => cloned.observed[k]!=null && !['string','boolean','number'].includes(typeof cloned.observed[k]))) return null;
   if (policy != null) {
     try { volumePolicy(policy); } catch { return null; }

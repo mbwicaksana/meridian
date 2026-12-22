@@ -66,9 +66,9 @@ test('empty bucket, shared weighted reservations, FIFO, spacing and no failure r
   await (await pending).release({ type: 'success' });
 });
 
-test('kline shadow uses two credits, never queues or competes for recovery', async t => {
+for (const caller of ['volume_shadow','price_shadow']) test(`${caller} uses two credits, never queues or competes for recovery`, async t => {
   const h = await fixture(t), a = h.make(), b = h.make();
-  const shadow = () => b.acquire({ weight: 2, minDelayMs: 2500, caller: 'volume_shadow' });
+  const shadow = () => b.acquire({ weight: 2, minDelayMs: 2500, caller });
   await a.status();
   await assert.rejects(shadow(), {code:'gmgn_admission_busy'});
   h.advance(2500);

@@ -456,7 +456,9 @@ export function createGmgnTransport({
         params[key] = values.length === 1 ? values[0] : values;
       }
       const body = options.body == null ? null : JSON.stringify(stableValue(options.body));
-      const identity = createHash("sha256").update(JSON.stringify([cfg.partition, method, pathname, params, body, retries, cfg.delay, options.expectedEpoch])).digest("hex");
+      // Idle-only reads may fail fast. Never let them own a live subscriber.
+      const shadow = ['price_shadow','volume_shadow'].includes(options.consumer);
+      const identity = createHash("sha256").update(JSON.stringify([cfg.partition, method, pathname, params, body, retries, cfg.delay, options.expectedEpoch, shadow])).digest("hex");
       const minRequestedAt = options.minRequestedAt ?? -Infinity;
       let flight = ["GET", "HEAD"].includes(method) ? [...flights].find(entry => entry.identity === identity &&
         entry.wait === options.wait && entry.signalFactory === options.signalFactory &&
@@ -575,17 +577,20 @@ export async function fetchFreshGmgnTokenAgeEvidence(expectedBaseMint, options =
   const responseMint = typeof info?.address === "string" ? info.address.trim() : null;
   const { price, priceVsAthPct } = gmgnPriceEvidence(info, expectedBaseMint) ?? {};
   const supply = requiredNum(info?.circulating_supply);
+  const botRate = requiredNum(info?.stat?.bot_degen_rate);
   return Object.freeze({
     requestedAt,
     receivedAt,
     responseMint,
     cooldownEpoch,
     priceVsAthPct: priceVsAthPct ?? null,
+    botDegenPct: responseMint === expectedBaseMint && (!info.chain || info.chain==='sol') && botRate != null && botRate>=0 && botRate<=1
+      ? botRate*100 : null,
     bundlerPct: responseMint === expectedBaseMint && (!info.chain || info.chain==='sol') && requiredNum(info.stat?.top_bundler_trader_percentage)!=null
       ? ratioPct(info.stat.top_bundler_trader_percentage) : null,
     volume5m: requiredNum(info?.price?.volume_5m),
     marketCap: price > 0 && supply > 0 ? price * supply : null,
-    identityMismatch: responseMint != null && responseMint !== expectedBaseMint,
+    identityMismatch: (responseMint != null && responseMint !== expectedBaseMint) || (info?.chain != null && info.chain!=='sol'),
     evidence: normalizeGmgnTokenAgeEvidence(info, { expectedBaseMint, requestedAt, receivedAt }),
   });
 }
@@ -979,7 +984,7 @@ async function fetchPoolDetailDirect(poolAddress, context = {}) {
   if (!data) return null;
   const pool = (data?.data || [])[0] ?? null;
   if (pool && pool.pool_address !== poolAddress) return null;
-  if (pool && (config.screening.volumeRatioShadowEnabled || config.screening.volumeRatioLiveEnabled)) pool.volumeObservedAt = new Date().toISOString();
+  if (pool) pool.volumeObservedAt = new Date().toISOString();
 
   // Fallback: if volatility=0 at 30m (no trades in window), escalate to 1h
   if (pool && (pool.volatility == null || Number(pool.volatility) === 0)) {
@@ -1020,36 +1025,47 @@ async function pickBestPool(pools, token, context = {}, infoCheck) {
   const s = config.screening;
   const policyActive = poolGuardsEnabled(s) || s.feeActiveTvlPriorityEnabled;
   const age = rankTokenAgeHours(token);
-  const scored = await Promise.all(pools.map(async (pool, i) => {
+  const scored = pools.map((pool, i) => {
     const d = details[i];
     const metrics = poolEntryMetrics(d, age, pool.pool_config?.base_fee_pct);
     const activeTvl = num(d?.active_tvl ?? pool.active_tvl ?? pool.tvl ?? pool.liquidity);
     const feeActiveTvlRatio = metrics.fee_active_tvl_ratio ?? 0;
     if (!policyActive) return { pool, detail: d, feeActiveTvlRatio, activeTvl };
-    let block = poolEntryBlock(metrics, s);
     const bin = requiredNum(pool.pool_config?.bin_step ?? d?.dlmm_params?.bin_step);
     const tvl = requiredNum(d?.tvl ?? pool.tvl ?? pool.liquidity);
     const volatility = requiredNum(d?.volatility);
     const organic = ceilOrganicScore(d?.token_x?.organic_score);
-    if (!block && d?.token_x?.address === token.address) {
-      const decision = await checkGuards({...metrics,pool:pool.address || pool.pool_address,mint:token.address,
-        organic_score:organic,gmgn_token_info_bundler_pct:infoCheck?.bundlerPct},s,{stage:'pool_selection',signal:context.signal,log});
-      block = decision?.block;
-    }
-    const eligible = !block && feeWithinBounds(metrics.fee_active_tvl_ratio, s)
+    const basic = feeWithinBounds(metrics.fee_active_tvl_ratio, s)
       && bin > 0 && bin >= (s.minBinStep ?? 0) && bin <= (s.maxBinStep ?? Infinity)
       && tvl >= Math.max(config.gmgn.minTvl ?? 0, s.minTvl ?? 0) && (s.maxTvl == null || tvl <= s.maxTvl)
       && volatility > 0 && volatility >= (s.minVolatility ?? 0) && (!(s.maxVolatility > 0) || volatility <= s.maxVolatility)
       && (!(s.minOrganic > 0) || organic >= s.minOrganic)
       && (!(s.minPoolVolume > 0) || metrics.volume_window >= s.minPoolVolume);
+    const block = basic ? poolEntryBlock(metrics, s) : null;
     if (block) log("gmgn", `[${block.block_code}] ${pool.address || pool.pool_address}: ${block.reason}`);
-    return { pool, detail: d, feeActiveTvlRatio, activeTvl, eligible, blocked: !!block };
-  }));
+    return { pool, detail: d, feeActiveTvlRatio, activeTvl, eligible:basic && !block, blocked:!!block, metrics, organic };
+  });
   // Don't discard a viable pool for this mint in favour of an ineligible priority pool.
   scored.sort((a, b) => (policyActive && Number(a.blocked) - Number(b.blocked))
     || (policyActive && Number(b.eligible) - Number(a.eligible))
     || feePriority(b.feeActiveTvlRatio, s) - feePriority(a.feeActiveTvlRatio, s)
     || b.feeActiveTvlRatio - a.feeActiveTvlRatio || b.activeTvl - a.activeTvl);
+  // Resolve only contenders, in rank order. If all contenders are vetoed or
+  // deferred, never hand one back to screening for a second try this cycle.
+  let lastBlock;
+  for (const {pool,detail,eligible,metrics,organic} of scored) {
+    if (!eligible || detail?.token_x?.address !== token.address) continue;
+    checkContext(context);
+    const address = pool.address || pool.pool_address;
+    const decision = await checkGuards({...metrics,pool:address,mint:token.address,
+      organic_score:organic,gmgn_token_info_bundler_pct:infoCheck?.bundlerPct},s,
+      {stage:'pool_selection',signal:context.signal,log,gmgnRequest:gmgnFetch,expectedEpoch:context.expectedEpoch,transport:context.transport});
+    checkContext(context);
+    if (!decision?.block) return {pool,detail};
+    lastBlock = decision.block;
+    log('gmgn', `[${lastBlock.block_code}] ${address}: ${lastBlock.reason}`);
+  }
+  if (lastBlock) return {pool:null,detail:null,reason:lastBlock.reason};
   return { pool: scored[0].pool, detail: scored[0].detail };
 }
 
@@ -1142,6 +1158,8 @@ function condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAn
     // Stage 1 GMGN rank: token-level metrics
     holders: num(token.holder_count || info.holder_count),
     mcap: round(num(token.market_cap || (num(info.price?.price ?? info.price) * num(info.circulating_supply)))),
+    mint_created_at_ms: info.address === token.address && Number.isSafeInteger(info.creation_timestamp)
+      ? info.creation_timestamp * 1000 : null,
     dev: info.dev?.creator_address || null,
     price: num(info.price?.price ?? info.price ?? token.price),
     price_change_pct: num(token.price_change_percent5m ?? token.price_change_percent),
@@ -1207,6 +1225,7 @@ async function checkBounceSetup(mint, context = {}, entry) {
     const end=closed15mEnd(), length=config.indicators.rsiLength??2;
     try {
       entry.selectedPool=await pickBestPool(entry.topPools,entry.token,context,entry.infoCheck);
+      if (entry.selectedPool.reason) return {passed:false,reasons:[entry.selectedPool.reason]};
       const pool=entry.selectedPool.pool;
       const addr=pool?.address||pool?.pool_address;
       if(!addr) throw Error('missing pool');
@@ -1518,13 +1537,17 @@ async function discoverGmgnPoolsImpl({ limit = 10, configOverride = null, ...con
     publish();
     const mint = token.address;
     try {
-      const { pool, detail: poolDetail } = selectedPool ?? await pickBestPool(topPools, token, context, infoCheck);
+      const { pool, detail: poolDetail, reason } = selectedPool ?? await pickBestPool(topPools, token, context, infoCheck);
       if (!pool) {
-        addFiltered(filtered, 5, token.symbol || mint, "pool selection failed", mint);
+        addFiltered(filtered, 5, token.symbol || mint, reason || "pool selection failed", mint);
         continue;
       }
       const security = {};
       const candidate = condenseGmgnCandidate({ token, pool, poolDetail, security, info, infoAnalysis: infoCheck, holdersAnalysis: holdersCheck, indicatorSignal, indicatorStatus });
+      const price = gmgnPriceEvidence(info,mint)?.price;
+      const supply = requiredNum(info.circulating_supply);
+      candidate.mint_market_cap_usd = price>0 && supply>0 ? price*supply : null;
+      candidate.mint_market_cap_at = infoAt ?? null;
       if (config.screening.volumeRatioShadowEnabled || config.screening.volumeRatioLiveEnabled) {
         // Never relabel rank volume from another interval. Token info already carries an explicit 5m field.
         const rank5m = rankParams.interval === '5m';

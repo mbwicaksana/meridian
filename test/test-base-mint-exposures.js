@@ -17,6 +17,7 @@ import {
   completeExposureMigration,
   confirmBaseMintExposure,
   createEmptyExposureLedger,
+  createScreenExposureReader,
   getExposureLedgerPath,
   getLiveReservationSummary,
   getMigrationStatus,
@@ -31,6 +32,8 @@ import {
   validateExposureLedger,
   withWalletDeploymentLease,
 } from "../base-mint-exposures.js";
+import { buildFilterSnapshot } from '../filter-snapshot.js';
+import { guardSettings,youngExposureDecision } from '../entry-guards.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MODULE_URL = pathToFileURL(path.join(ROOT, "base-mint-exposures.js")).href;
@@ -313,6 +316,32 @@ test("failed pre-submit releases same-mint blocker without establishing exposure
   assert.equal(next.confirmed_exposure_count_before, 0);
 });
 
+test('the calendar anchor and distinct refreshed quotes survive signed journal recovery without counting a submission as exposure',t=>{
+  const f=fixture();t.after(f.cleanup);
+  migrate(f.ledgerPath,'wallet-a',['mint-old']);
+  const wallet='wallet-a',baseMint='mint-a';
+  const check=createScreenExposureReader(wallet,f.ledgerPath);
+  assert.equal(check({wallet,baseMint:'mint-old'}).confirmed_exposure_count,1);
+  assert.equal(check({wallet:'wallet-b',baseMint}),null);
+  reserveBaseMintExposure(reservation(f.ledgerPath,{canonicalSizingStatus:'wallet_calendar_allocation',canonicalAmountSol:10,
+    rawAdjustedAmountSol:5,desiredAdjustedAmountSol:5,adjustedAmountSol:4.99,submittedLamports:4990000000,
+    multiplier:.5,minimumClamped:false,positionAddress:'position-a'}));
+  const filterSnapshot=buildFilterSnapshot({candidate:{pool:'pool-a',base:{mint:baseMint}},capturedAt:T1,
+    screeningConfig:{fixedSlotAllocation:{enabled:true},youngLowMarketCapGuard:{mode:'live'}}});
+  Object.assign(filterSnapshot.observed,{calendar_captured_at:T0,calendar_balance_lamports:30e9,calendar_slot_sol:10,
+    calendar_slot_count:3,calendar_cap_sol:10,calendar_gas_reserve_sol:.15,calendar_available_limit_sol:4.99,calendar_final_sol:4.99,
+    guard_young_first:true,guard_young_low_mcap_hit:false,guard_young_mcap_usd:235000,guard_young_mcap_at:T2});
+  journal(f.ledgerPath,{filterSnapshot,role:'create_and_add_liquidity'});
+  Object.assign(filterSnapshot.observed,{guard_young_mcap_usd:226000,guard_young_mcap_at:T3});
+  journal(f.ledgerPath,{filterSnapshot,signature:'signature-b',role:'create_and_add_liquidity',recentBlockhash:'blockhash-b',journaledAt:T3});
+  const m=loadExposureLedger({ledgerPath:f.ledgerPath}).wallets[wallet].mints[baseMint];
+  assert.equal(createScreenExposureReader(wallet,f.ledgerPath)({wallet,baseMint}).confirmed_exposure_count,0);
+  const txs=m.attempts['attempt-a'].signed_transactions;
+  assert.deepEqual(txs.map(s=>s.filter_snapshot.observed.guard_young_mcap_usd),[235000,226000]);
+  assert.ok(txs.every(s=>s.filter_snapshot.observed.calendar_captured_at===T0 && s.filter_snapshot.observed.calendar_final_sol===4.99));
+  assert.equal(getLiveReservationSummary({ledgerPath:f.ledgerPath,wallet}).reserved_lamports,4990000000);
+});
+
 test("reservation policy refresh atomically updates amount and revision", t => {
   const f = fixture();
   t.after(f.cleanup);
@@ -467,6 +496,32 @@ test("confirmation requires expected position and a pre-send journaled finalized
     wallet: "wallet-a", baseMint: "mint-a", attemptId: "attempt-a", positionAddress: "position-a",
     finalizedSignatures: ["unknown-signature"], finalizedAt: T3, ledgerPath: f.ledgerPath,
   }), EXPOSURE_ERROR_CODES.INVALID);
+});
+
+test('ten confirmed entries across pools exhaust one wallet cap; a replacement does not consume an extra entry',t=>{
+  const f=fixture();t.after(f.cleanup);
+  const wallet='wallet-a',baseMint='mint-a',ledgerPath=f.ledgerPath;
+  migrate(ledgerPath,wallet);migrate(ledgerPath,'wallet-b');
+  const cap=guardSettings({youngRepeatExposureCap:{mode:'live'}}).youngRepeatExposureCap;
+  const read=(address=wallet)=>createScreenExposureReader(address,ledgerPath)({wallet:address,baseMint}).confirmed_exposure_count;
+  for(let n=0;n<10;n++) {
+    const ids={wallet,baseMint,ledgerPath,attemptId:`attempt-${n}`,positionAddress:`position-${n}`};
+    const reserved=reserveBaseMintExposure(reservation(ledgerPath,{...ids,poolAddress:`pool-${n%2}`}));
+    assert.equal(youngExposureDecision(cap,{count:read(),age:22}).block,null);
+    const current=journal(ledgerPath,{...ids,signature:`sig-${n}`,expectedRevision:reserved.revision,role:'create_and_add_liquidity'});
+    let landed=`sig-${n}`;
+    if (n===9) {
+      landed='replacement';
+      assertCode(()=>journal(ledgerPath,{...ids,signature:landed,expectedRevision:reserved.revision}),EXPOSURE_ERROR_CODES.PERSISTENCE);
+      journal(ledgerPath,{...ids,signature:landed,expectedRevision:current.revision,role:'create_and_add_liquidity',recentBlockhash:'replacement-hash'});
+    }
+    assert.equal(read(),n);
+    confirmBaseMintExposure({...ids,finalizedSignatures:[landed],finalizedAt:T3});
+  }
+  assert.equal(read(),10);
+  assert.equal(youngExposureDecision(cap,{count:read(),age:23.999}).block.block_code,'youngRepeatExposureCap');
+  assert.equal(read('wallet-b'),0);
+  assert.equal(youngExposureDecision(cap,{count:read(),age:24}).block,null);
 });
 
 test("live reservation summary counts capital and slots by lifecycle status", t => {

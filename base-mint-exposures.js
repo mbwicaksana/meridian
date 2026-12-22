@@ -712,6 +712,23 @@ function migrationAttempt(wallet, baseMint, attemptId, observedAt, completedAt) 
   };
 }
 
+// Shortlist optimization only. Lazily validate once per scan, then discard the
+// attempt journals. Authorization still uses the live ledger under the lease.
+export function createScreenExposureReader(wallet, ledgerPath = getExposureLedgerPath()) {
+  let counts;
+  return ({wallet:requested,baseMint}) => {
+    if (!wallet || requested !== wallet || !baseMint) return null;
+    if (counts === undefined) {
+      counts = null;
+      const state = walletState(readLedger(path.resolve(ledgerPath), {create:false}),wallet);
+      if (state?.migration_status === 'complete' && state.migration_wallet === wallet) {
+        counts = new Map(Object.entries(state.mints).map(([id,m])=>[id,m.confirmed_exposure_count]));
+      }
+    }
+    return counts && {migration_status:'complete',confirmed_exposure_count:counts.get(baseMint) ?? 0};
+  };
+}
+
 export function classifyBaseMintExposure({ wallet, baseMint, ...options }) {
   const ledger = loadExposureLedger(options);
   const walletEntry = walletState(ledger, wallet);
