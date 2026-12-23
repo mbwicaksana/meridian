@@ -17,6 +17,8 @@ into these files. Keep changes as valid JSON with the correct types.
 
 See [deployment capacity](CONFIG-DRIVEN-CAPACITY.md) for the optional Wallet
 Calendar baseline, hard cap, first-exposure multiplier and live-balance limit.
+`walletCalendarIntervalMin` controls the shared zero-position refresh interval
+(default 5 minutes). See [Wallet Calendar](WALLET-CALENDAR.md) for daily reporting.
 See [entry filters and observations](ENTRY-GUARDS.md) for the young-mint veto,
 shadow sizing, depth, daily SOL alerts and portfolio stress estimates.
 

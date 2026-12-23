@@ -297,6 +297,20 @@ function cycleFixture(candidateImpl) {
   return { context, notifications, entries: () => entries };
 }
 
+test('screening waits for the shared calendar refresh before reading wallet and sizing',async()=>{
+  const {context}=cycleFixture(async()=>({candidates:[]}));
+  const events=[];
+  let release;
+  context.config.screening.fixedSlotAllocation={enabled:true};
+  context.walletSnapshotTick=()=>new Promise(resolve=>{events.push('check');release=resolve});
+  context.getWalletBalances=async()=>{events.push('balance');return {wallet:'wallet',sol:30}};
+  context.resolveDeploySizing=()=>{events.push('size');return {status:'blocked',block_code:'max_positions_reached'}};
+  const pending=context.runScreeningCycle({silent:true});
+  assert.deepEqual(events,['check']);
+  release();await pending;
+  assert.deepEqual(events,['check','balance','size']);
+});
+
 test("cron/manual cycles each send exactly one honest defer and release workflow guards", async () => {
   const fixture = cycleFixture(async () => { throw ban(); });
   for (const caller of ["screening_cron", "cli_screen", "manual"]) {

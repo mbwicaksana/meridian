@@ -3289,6 +3289,7 @@ async function deployPositionUnlocked({
   let emptyPositionFinalized = false;
   const finalizedSignatures = [];
   const calendarEvidence = () => policy.calendar_captured_at ? {
+    calendar_finalized_slot:policy.calendar_finalized_slot,
     calendar_balance_lamports:policy.calendar_balance_lamports,calendar_captured_at:policy.calendar_captured_at,
     calendar_slot_sol:policy.canonical_amount_sol,calendar_slot_count:policy.allocation_divisor,
     calendar_cap_sol:sizingConfig.maxDeployAmount,calendar_gas_reserve_sol:sizingConfig.gasReserve,
@@ -4217,10 +4218,13 @@ async function fetchOpenPositionsFromMeridian({ walletAddress, agentId }) {
 }
 
 // ─── Get My Positions ──────────────────────────────────────────
-export async function getMyPositions({ force = false, silent = false } = {}) {
+export async function getMyPositions({ force = false, silent = false, afterInflight = false } = {}) {
   if (!force && _positionsCache?.complete === true && Date.now() - _positionsCacheAt < POSITIONS_CACHE_TTL) {
     return _positionsCache;
   }
+  // A post-balance verification must start after the balance read. An existing
+  // poll may have dispatched its RPC request before that observation.
+  if (afterInflight && _positionsInflight) await _positionsInflight;
   if (_positionsInflight) return _positionsInflight;
 
   let walletAddress;

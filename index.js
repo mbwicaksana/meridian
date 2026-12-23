@@ -18,7 +18,10 @@ import { formatGmgnScreeningStatus, gmgnDeferredStatus } from "./gmgn-screening-
 import { formatGmgnCandidateForPrompt } from "./tools/gmgn.js";
 import { config, reloadManagementConfig } from "./config.js";
 import { resolveDeploySizing, sizingConfigFrom } from "./deploy-sizing.js";
-import { WALLET_CALENDAR_FILE, readWalletBaseline } from './wallet-snapshots.js';
+import { createWalletSnapshots, readWalletBaseline } from './wallet-snapshots.js';
+import { observeFlatWallet } from './wallet-observation.js';
+import { PublicKey } from '@solana/web3.js';
+import { withDeployRpcTimeout } from './deploy-transaction-reliability.js';
 import { createDailyLossObserver } from './daily-loss-shadow.js';
 import { getPerformanceSummary, listPerformancePending } from "./lessons.js";
 import { executeTool, registerCronRestarter } from "./tools/executor.js";
@@ -38,7 +41,7 @@ import {
   createLiveMessage,
 } from "./telegram.js";
 import { generateBriefing } from "./briefing.js";
-import { assertCompletePositionScan, buildPortfolioSnapshot, formatPortfolioReport, validatePortfolioSnapshot, partialPortfolioReport } from "./portfolio-report.js";
+import { buildPortfolioSnapshot, formatPortfolioReport, validatePortfolioSnapshot, partialPortfolioReport } from "./portfolio-report.js";
 import { getLastBriefingDate, setLastBriefingDate, getPortfolioReportSnapshot, setPortfolioReportSnapshot, getTrackedPosition, getTrackedPositions, setPositionInstruction, setPendingCloseTrigger, updateLowestPnlObservation, updatePnlAndCheckExits, pruneClosedPositions, trackPosition, repairTrackedDeployMetadata, confirmPeak, confirmPeakV215, evaluateTrailingExitV215, evaluateDirectTPV215, migrateLegacyPeaks, clearCloseIntent, registerExitSignal, registerStopLossObservation, isClaimCooldownActive, claimCooldownRemaining, mutateFarBelowWatch, readValidatedFarBelowWatch, FAR_BELOW_STATE_DEFAULTS } from "./state.js";
 import { recordPositionSnapshot, recallForPool, addPoolNote, getActiveBaseMintCooldowns, flushSnapshotsToDisk } from "./pool-memory.js";
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
@@ -236,7 +239,7 @@ if (isMain) {
   if (s.fixedSlotAllocation.enabled) {
     let baseline;
     try { baseline = readWalletBaseline(getWalletAddress()); } catch { /* admission verifies wallet identity */ }
-    log('startup', `Wallet Calendar sizing: ${baseline ? `${baseline.lamports / 1e9} SOL at ${baseline.captured_at}` : 'unavailable'} | slots=${config.risk.maxPositions} cap=${config.risk.maxDeployAmount} SOL gas=${config.management.gasReserve} SOL`);
+    log('startup', `Wallet Calendar sizing: ${baseline ? `${baseline.lamports / 1e9} SOL at ${baseline.captured_at}` : 'unavailable'} | refresh when flat=${config.schedule.walletCalendarIntervalMin}m | slots=${config.risk.maxPositions} cap=${config.risk.maxDeployAmount} SOL gas=${config.management.gasReserve} SOL`);
   }
   log("startup", `Volume ratios: ${JSON.stringify(s.volumeRatioPolicy)} firstExposure=${JSON.stringify(s.firstExposureSizing)} invalid=${s.entryPolicyInvalid}`);
   log('startup', `Entry guards: ${JSON.stringify(Object.fromEntries(GUARD_KEYS.map(k=>[k,s[k]])))}`);
@@ -291,36 +294,38 @@ let _entryBusy = false; // prevents concurrent deploy-capable paths
 import {monitorFlip} from './tools/dlmm.js';
 import {flipError,recordFlipTick,reconcileFlips} from './tools/flip-live.js';
 import {TRADE_HISTORY_PATH as flipHistoryRoot} from './trade-history.js';
-import {getPrimaryRpcConnection as flipRpc} from './tools/rpc.js';
+import {getPrimaryRpcConnection} from './tools/rpc.js';
+const flipRpc = getPrimaryRpcConnection;
 const flipEvidence=new Map();
 const observeEarlyYield = createYieldObserver(logSnapshot);
-const walletSnapshotTick = (await import("./wallet-snapshots.js")).createWalletSnapshots({
-  file: WALLET_CALENDAR_FILE,
-  observe: async () => {
-    if (_entryBusy || walletWriter.busy || config.dryRun || process.env.DRY_RUN==='true') return { status: "unavailable" };
-    _entryBusy = true;
-    try {
-      const before = await getMyPositions({ force: true, silent: true });
-      const wallet = getWalletAddress();
-      assertCompletePositionScan(before,wallet,Date.now());
-      if (before.protection_only) return {status:'unavailable'};
-      if (before.positions.length) return { status: "open_positions" };
-      if (getLiveReservationSummary({wallet,create:false}).attempts.length || getTrackedPositions(true,wallet).length) return {status:'unavailable'};
-      const { PublicKey } = await import("@solana/web3.js");
-      const { getPrimaryRpcConnection } = await import("./tools/rpc.js");
-      const lamports = await getPrimaryRpcConnection().getBalance(new PublicKey(wallet), "finalized");
-      const after = await getMyPositions({ force: true, silent: true });
-      if (walletWriter.busy) return { status: "unavailable" };
-      assertCompletePositionScan(after,wallet,Date.now());
-      if (after.protection_only || getWalletAddress()!==wallet) return {status:'unavailable'};
-      if (after.positions.length) return { status: "open_positions" };
-      if (getLiveReservationSummary({wallet,create:false}).attempts.length || getTrackedPositions(true,wallet).length) return {status:'unavailable'};
-      return { status: "ready", wallet, lamports };
-    } finally { _entryBusy = false; }
-  },
+// Calendar and sizing may be due together. Share one bounded observation;
+// never block stop-loss handling or let a late RPC response update the anchor.
+async function observeZeroPositions() {
+  const busy = () => shutdownStarted || config.dryRun || process.env.DRY_RUN==='true' ||
+    walletWriter.busy || walletWriter.emergency || _closeInFlightPositions.size || _closeReconciliationPending.size;
+  if (_entryBusy || busy()) return {status:'unavailable'};
+  _entryBusy = true;
+  const generation = _cronGeneration;
+  try {
+    return await observeFlatWallet({
+      getWallet:getWalletAddress, busy:()=>busy() || generation!==_cronGeneration,
+      writeRevision:()=>walletWriter.revision,
+      scan:()=>withDeployRpcTimeout(()=>getMyPositions({force:true,silent:true,afterInflight:true})),
+      readBalance:wallet=>withDeployRpcTimeout(()=>getPrimaryRpcConnection().getBalanceAndContext(new PublicKey(wallet),'finalized')),
+      tracked:wallet=>getTrackedPositions(true,wallet),
+      reservations:wallet=>getLiveReservationSummary({wallet,create:false}),
+      pendingClose:()=>listPerformancePending().length>0,
+    });
+  } finally { _entryBusy=false; }
+}
+const walletSnapshotTick = createWalletSnapshots({
+  intervalMinutes:config.schedule.walletCalendarIntervalMin, observe:observeZeroPositions,
+  emit:event=>log('wallet_snapshot',JSON.stringify(event)),
 });
-setInterval(() => walletSnapshotTick().catch(() => log("wallet_snapshot", "Snapshot storage unavailable")), 30000).unref();
 if (isMain) {
+  // Calendar reporting continues independently of the trading schedule and
+  // blackout. The tick coalesces missed callbacks to the current interval.
+  setInterval(() => walletSnapshotTick()?.catch(() => log("wallet_snapshot", "Snapshot storage unavailable")), 30000).unref();
   const observeLoss = createDailyLossObserver({getWallet:getWalletAddress,getTracked:getTrackedPositions,
     emit:logSnapshot,notify:sendMessage});
   const tick = () => {
@@ -1460,6 +1465,9 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
   try {
     reloadManagementConfig();
 
+    // Join the clock tick before determining slot size. Startup also checks
+    // immediately so a flat wallet need not wait through a full screening cycle.
+    if (config.screening.fixedSlotAllocation?.enabled) await walletSnapshotTick();
     let exposureAdmission = getExposureEntryAdmissionStatus();
     if (!exposureAdmission.enabled) {
       await reconcileExposureAdmission({ updateAdmission: true });
@@ -2712,7 +2720,7 @@ function formatWalletStatus(wallet, positions) {
   const sizingLine = sizing.status === "blocked"
     ? `Next deploy: blocked (${sizing.block_code})`
     : sizing.status === 'wallet_calendar_allocation'
-    ? `Wallet Calendar: ${sizing.calendar_balance_lamports/1e9} SOL / ${sizing.allocation_divisor} slots | Base: ${sizing.canonical_amount_sol} SOL | Next deploy up to ${sizing.amount_sol} SOL`
+    ? `Wallet Calendar: ${sizing.calendar_balance_lamports/1e9} SOL / ${sizing.allocation_divisor} slots (${sizing.calendar_captured_at}) | Base: ${sizing.canonical_amount_sol} SOL | Next deploy up to ${sizing.amount_sol} SOL`
     : `Next deploy amount: ${sizing.amount_sol} SOL (${sizing.allocation_tier}; divisor ${sizing.allocation_divisor})`;
   const hive = isHiveMindEnabled() ? "on" : "off";
   return [

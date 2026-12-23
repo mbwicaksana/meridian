@@ -288,6 +288,20 @@ test("full discovery routes return before exact verification and preserve honest
   }
 });
 
+test('post-balance position verification never borrows an earlier in-flight scan',async()=>{
+  let release,calls=0;
+  const h=syncHarness({present:true});
+  Object.assign(h.context,{_positionsCache:null,_positionsCacheAt:0,_positionsInflight:new Promise(resolve=>{release=resolve}),
+    config:{pnl:{source:'rpc'}},getWallet:()=>({publicKey:{toString:()=>wallet}}),
+    computePositions:async()=>{calls++;return h.scan([])},syncDefinitivePositionScan:async()=>{}});
+  vm.runInContext(['getMyPositions','markCompletePositionScan','markFailedPositionScan','hasValidRawPositionScan'].map(name=>extract(name)).join('\n'),h.context);
+  const p=h.context.getMyPositions({force:true,silent:true,afterInflight:true});
+  assert.equal(calls,0);
+  h.context._positionsInflight=null;release({old:true});
+  const result=await p;
+  assert.equal(calls,1);assert.equal(result.complete,true);assert.equal(result.old,undefined);
+});
+
 test("fresh exact-target SDK valuation is returned for omitted position protection without cached PnL", async () => {
   const h = syncHarness({ present: true });
   const tracked = h.stored().positions[id];

@@ -72,6 +72,7 @@ recovery-guard-state.json
 recovery-guard-state.json.tmp
 wallet-snapshots.json
 wallet-snapshots.json.tmp
+.wallet-snapshots.json.*.tmp
 wallet-capital-flows.json
 wallet-capital-flows.json.tmp
 /flip-live.sqlite*

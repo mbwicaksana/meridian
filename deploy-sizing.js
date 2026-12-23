@@ -39,6 +39,7 @@ const BASE_MINT_TELEMETRY_FIELDS = Object.freeze([
   "active_positions", "reserved_position_slots", "allocation_tier", "allocation_divisor",
   "deployable_free_sol", "raw_amount_sol",
   "calendar_captured_at", "calendar_balance_lamports", "available_limit_sol",
+  "calendar_finalized_slot",
   "minimum_deploy_sol", "minimum_clamped", "explicit_override", "ledger_status",
   "exposure_ledger_revision", "block_code", "transaction_signatures",
 ]);
@@ -201,7 +202,7 @@ export function applyBaseMintAgeAwareSizing(canonicalSizing, {
     allocation_divisor: explicitOverride ? null : canonicalSizing?.allocation_divisor ?? null,
     deployable_free_sol: explicitOverride ? null : canonicalSizing?.deployable_free_sol ?? null,
     raw_amount_sol: explicitOverride ? null : canonicalSizing?.raw_amount_sol ?? null,
-    ...(calendar && { calendar_captured_at:canonicalSizing.calendar_captured_at,
+    ...(calendar && { calendar_captured_at:canonicalSizing.calendar_captured_at, calendar_finalized_slot:canonicalSizing.calendar_finalized_slot,
       calendar_balance_lamports:canonicalSizing.calendar_balance_lamports, available_limit_sol:canonicalSizing.available_limit_sol }),
     raw_adjusted_amount_sol: null,
     desired_adjusted_amount_sol: null,
@@ -460,6 +461,7 @@ export function resolveDeploySizing(walletBalance, positionScan, sizingConfig, c
     const available = Math.floor(free/LAMPORTS_PER_CENT);
     const amount = Math.min(canonical,available)/100;
     const allocation = {...base,status:'wallet_calendar_allocation',allocation_tier:'wallet_calendar',
+      calendar_finalized_slot:snapshot.finalized_slot ?? null,
       allocation_divisor:sizingConfig.maxPositions,calendar_balance_lamports:snapshot.lamports,
       calendar_captured_at:snapshot.captured_at,raw_amount_sol:snapshot.lamports/1e9/sizingConfig.maxPositions,
       canonical_amount_sol:canonical/100,available_limit_sol:available/100,deployable_free_sol:free/1e9,amount_sol:amount};
@@ -509,7 +511,7 @@ export function calendarSizingCurrent(sizing, wallet, now = Date.now(), read = r
   if (sizing.status !== 'wallet_calendar_allocation') return true;
   const latest = read(wallet,now);
   return latest?.wallet === wallet && latest.captured_at === sizing.calendar_captured_at &&
-    latest.lamports === sizing.calendar_balance_lamports;
+    latest.lamports === sizing.calendar_balance_lamports && (latest.finalized_slot ?? null) === sizing.calendar_finalized_slot;
 }
 
 export function youngEntryCurrent(policy, rule, now = Date.now()) {

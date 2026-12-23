@@ -980,7 +980,7 @@ export function getLiveReservationSummary({ wallet, ...options }) {
   }
   attempts.sort((a, b) => a.attempt_id.localeCompare(b.attempt_id));
   return {
-    wallet, revision: ledger.revision, attempts,
+    wallet, revision: ledger.revision, attempts, migration_status: state?.migration_status ?? 'uninitialized',
     reserved_lamports: attempts.filter(attempt => attempt.reserves_capital).reduce((sum, attempt) => sum + attempt.submitted_lamports, 0),
     reserved_position_slots: attempts.filter(attempt => attempt.reserves_position_slot).length,
   };

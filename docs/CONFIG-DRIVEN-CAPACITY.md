@@ -7,6 +7,7 @@ Example `user-config.json` settings for three fixed slots:
 ```json
 {
   "fixedSlotAllocation": {"enabled":true, "baseline":"wallet_calendar"},
+  "walletCalendarIntervalMin": 5,
   "activePositionTierSizingEnabled": false,
   "maxPositions": 3,
   "maxDeployAmount": 10,
@@ -18,9 +19,10 @@ Example `user-config.json` settings for three fixed slots:
 
 `wallet_calendar_allocation` uses the latest successful [Wallet Calendar](WALLET-CALENDAR.md)
 capture for the signing wallet. Order by actual `captured_at`, including on
-restart, and use gross native lamports. Pending attempts, adjusted calendar
-deltas, deposits, withdrawals and LP closes do not update the anchor. Only a
-new successful capture replaces it. Missing, corrupt, future or conflicting
+restart, and use gross native lamports. Meridian checks every five minutes.
+Only a verified zero-position capture updates the calendar and sizing together;
+it includes transfers and realized changes reflected in the finalized balance.
+While positions remain open, keep the last verified amount. Missing, corrupt, future or conflicting
 evidence blocks automatic entry rather than switching sizing modes.
 
 1. Slot = floor to 0.01 SOL of `min(captured SOL / maxPositions, maxDeployAmount)`.

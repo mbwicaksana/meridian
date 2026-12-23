@@ -197,5 +197,6 @@ export const GUARD_OBSERVED_KEYS = Object.freeze([
   ...Object.keys(youngEntryDecision({...defaults.youngLowMarketCapGuard,mode:'shadow'},{}).observed),
   ...Object.keys(youngExposureDecision({...defaults.youngRepeatExposureCap,mode:'shadow'},{}).observed),
   'calendar_balance_lamports','calendar_captured_at','calendar_slot_sol','calendar_slot_count',
+  'calendar_finalized_slot',
   'calendar_cap_sol','calendar_gas_reserve_sol','calendar_available_limit_sol','calendar_final_sol',
 ]);

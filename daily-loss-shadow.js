@@ -68,7 +68,8 @@ export function createDailyLossObserver({getWallet,getTracked,emit,notify,dbFile
     busy=true;
     try {
       const now=clock(),wallet=getWallet(),day=walletDate(now),start=Date.parse(`${day}T00:00:00+07:00`);
-      const baseline=readWalletBaseline(wallet,now,calendarFile,start);
+      // Today's rolling row can be replaced. Always pin the last prior WIB day.
+      const baseline=readWalletBaseline(wallet,now,calendarFile,start-1);
       const tracked=getTracked();
       const db=new DatabaseSync(dbFile,{readOnly:true});
       let settlements;

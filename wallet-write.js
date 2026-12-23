@@ -2,6 +2,7 @@
 // Never queue a signed decision: on contention the next scan must decide again.
 export function createWalletWriter() {
   let active = null;
+  let revision = 0;
   let emergencyUntil = 0;
   let entries = new AbortController();
   const closing = new Map();
@@ -16,6 +17,8 @@ export function createWalletWriter() {
   return {
     stop() { stopped = true; entries.abort(); },
     get busy() { return active !== null || closing.size !== 0; },
+    // Detect even a write that began and ended between two balance checks.
+    get revision() { return revision; },
     get canClose() { return active === null; },
     get emergency() { return Date.now() < emergencyUntil; },
     // Only unsigned entry reads subscribe. Never interrupt a submitted write
@@ -46,6 +49,7 @@ export function createWalletWriter() {
         return { success: false, blocked: true, block_code: 'wallet_write_busy', reason: `Wallet busy: ${active?.name ?? 'settlement'}` };
       }
       const owner = { name, position };
+      revision++;
       active = owner;
       if (name === 'close_position') closing.set(position, owner);
       try { return await execute(); }
