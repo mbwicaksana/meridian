@@ -9,6 +9,7 @@ import { Coverage, money, returnPct, useReportingCurrency, type Currency } from 
 import { ClosePathSection, LiveRangeBadge } from "./ClosePath";
 import { HeliusQuota } from "./HeliusQuota";
 import { InventoryGuardStatus } from "./InventoryGuardStatus";
+import { DownloadPnlCard, cardNumber, safeCardId } from "./PnlCard";
 
 function useApi(path: string, keys: string[] = [], refetchInterval?: number) {
   return useQuery({ queryKey: [path], queryFn: () => api(path), enabled: Boolean(path), refetchInterval, select: (value) => ({ raw: value, rows: asRows(value, keys), record: asRecord(value) }) });
@@ -223,11 +224,20 @@ function TradeDrawer({ trade, unit, onClose }: { trade: RecordValue; unit:Curren
   const triggerLabel = triggerPct==null ? 'Return unavailable' : `${returnPct(triggerPct)} (recorded)`;
   const requestedAttempt = trade.close_attempt_id;
   const attemptMismatch = requestedAttempt != null && requestedAttempt !== (record.close_attempt_id ?? asRecord(envelope.summary).close_attempt_id);
-  return <Drawer title={pairValue(asRecord(record.market)) || pairValue(trade)} eyebrow="Trade evidence" onClose={onClose}>
+  const held = cardNumber(nestedFind(record, 'minutes_held') ?? nestedFind(trade, 'minutes_held'));
+  const exit = find(close, 'outcome_code', 'decision_code') ?? summary.outcome_code ?? trade.outcome_code;
+  const pair = text(find(asRecord(record.market), 'pool_name', 'pair'), pairValue(trade));
+  return <Drawer title={pair} eyebrow="Trade evidence" onClose={onClose}>
     {detail.isLoading && <LoadingState label="Loading complete evidence" />}
     {detail.isError && <ErrorState error={detail.error} retry={() => detail.refetch()} />}
     {attemptMismatch && <p className="inline-error">This ledger record does not match the linked close attempt. Its settlement must not be used for that productivity comparison.</p>}
-    <DownloadPnlCard disabledReason={detail.isLoading || detail.isFetching ? "Loading trade detail…" : detail.isError ? "Trade detail could not be loaded." : attemptMismatch ? "Close-attempt identity does not match." : result==null ? `${unit} settlement unavailable.` : !Object.keys(asRecord(envelope.record)).length ? "Complete trade detail is unavailable." : undefined} data={{ title: pairValue(asRecord(record.market)) || pairValue(trade), date: cardTime(close.recorded_at), value: cardNumber(result), unit, filename: `meridian-trade-${safeCardId(id)}-${safeCardId(record.close_attempt_id ?? summary.close_attempt_id)}-${unit}.png`, details: [["Return", returnPct(settledPct)], ["Hold duration", cardNumber(nestedFind(record, "minutes_held") ?? nestedFind(trade, "minutes_held")) == null ? "—" : `${number(nestedFind(record, "minutes_held") ?? nestedFind(trade, "minutes_held"), 0)}m`], ["Exit reason", humanizeCode(find(close, "close_reason", "decision_code") ?? find(trade, "outcome_code"))]] }} />
+    <DownloadPnlCard disabledReason={detail.isLoading || detail.isFetching ? "Loading trade detail…" : detail.isError ? "Trade detail could not be loaded." : attemptMismatch ? "Close-attempt identity does not match." : cardNumber(result)==null ? `${unit} settlement unavailable.` : !Object.keys(asRecord(envelope.record)).length ? "Complete trade detail is unavailable." : undefined} data={{
+      kind: 'trade', title: pair, date: text(close.recorded_at),
+      value: cardNumber(result), returnPct: cardNumber(settledPct), unit,
+      filename: `meridian-trade-${safeCardId(id)}-${safeCardId(record.close_attempt_id ?? summary.close_attempt_id)}-${unit}.png`,
+      duration: held == null ? '—' : `${number(held, 0)}m`,
+      exit: humanizeCode(exit === 'UNKNOWN' || !exit ? close.close_reason : String(exit).toLowerCase()).replace(/\btp\b/i, 'TP'),
+    }} />
     <div className="result-callout"><span>Settled result · {unit}{attemptMismatch ? " (different or unknown attempt)" : ""}</span><Signed value={settledPct}><strong>{returnPct(settledPct)}</strong></Signed><small>{money(result,unit)}</small></div>
     <dl className="definition-list">{Object.entries({Deposits:basis,Withdrawals:unit==='SOL'?summary.final_sol:asRecord(settlement).final_value_usd,Fees:summary.fees,Peak:asRecord(summary.observed_peak).amount,Lowest:asRecord(summary.observed_lowest).amount}).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{money(value,unit)}</dd></div>)}</dl>
     <h3>Close trigger vs settlement</h3><div className="comparison"><div><span>Agent trigger{triggerUnit && ` · ${triggerUnit}`}</span><strong>{humanizeCode(find(close, "close_reason", "decision_code"))}</strong><p>{triggerLabel} at {dateTime(find(close, "trigger_time", "triggered_at"))}</p></div><div><span>Meteora settlement · {unit}</span><strong>{result==null?'Unavailable':humanizeCode(summary.settlement_status)}</strong><p>{returnPct(settledPct)} recorded {dateTime(close.recorded_at)}</p></div></div>
@@ -383,4 +393,3 @@ export const collectionDefinitions: Record<string, CollectionDefinition> = {
   decisions: { eyebrow: "Why the agent acted", title: "Decisions & actions", intro: "A chronological editorial ledger of deploys, skips, closes, claims, swaps, and their stated rationale.", path: "/api/decisions", keys: ["decisions", "actions"], primary: ["summary", "type", "action"], secondary: ["reason", "actor"], status: ["type", "status", "outcome"], time: ["ts", "timestamp", "created_at"], empty: "No decisions are available" },
   automation: { eyebrow: "Cadence and resilience", title: "Automation & dependencies", intro: "Cron schedules, external services, model providers, health checks, and restart policy in one operational register.", path: "/api/automation", keys: ["jobs", "dependencies", "services"], primary: ["name", "job", "service"], secondary: ["schedule", "description", "endpoint"], status: ["status", "health", "enabled"], time: ["last_run_at", "checked_at", "updated_at"], empty: "No automation metadata returned" },
 };
-import { DownloadPnlCard, cardNumber, cardTime, safeCardId } from "./PnlCard";

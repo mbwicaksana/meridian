@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api, asRecord, asRows, dateTime, humanizeCode, number, numeric, pct, text, type RecordValue } from "./api";
+import { api, asRecord, asRows, dateTime, humanizeCode, number, numeric, text, type RecordValue } from "./api";
 import { Coverage, money, returnPct, type Currency } from './ReportingCurrency';
 import { EmptyState, ErrorState, LoadingState, Panel } from "./components";
 import { DownloadPnlCard, cardNumber } from "./PnlCard";
@@ -160,7 +160,11 @@ function CalendarDayDetail({ date, onClose, unit }: { date: string; onClose: () 
               <div><dt>Up / down</dt><dd>{number(summary.wins, 0)} / {number(summary.losses, 0)}</dd></div>
               <div><dt>Average result</dt><dd>{returnPct(summary.pnl_pct_avg)}</dd></div>
             </dl>
-            <DownloadPnlCard disabledReason={Number(summary.missing)>0?'Waiting for complete settlements.':undefined} data={{ title: "Daily realized P&L", date: `${date} WIB`, value: cardNumber(summary[key]), unit, filename: `meridian-performance-${date}-${unit}.png`, details: [["Closed trades", number(summary.trades, 0)], ["Win rate", cardNumber(summary.wins) != null && Number(summary.trades) > 0 ? pct(Number(summary.wins) / Number(summary.trades) * 100) : "—"], ["Wins / losses", `${number(summary.wins, 0)} / ${number(summary.losses, 0)}`]] }} />
+            <DownloadPnlCard disabledReason={Number(summary.missing)>0?'Waiting for complete settlements.':undefined} data={{
+              kind: 'performance', title: 'Daily realized P&L', date,
+              value: cardNumber(summary[key]), unit, filename: `meridian-performance-${date}-${unit}.png`,
+              trades: cardNumber(summary.trades), wins: cardNumber(summary.wins), losses: cardNumber(summary.losses),
+            }} />
             <ul className="calendar-closes">
               {items.map((item) => <li key={text(item.position)}>
                 <div className="calendar-close-head">

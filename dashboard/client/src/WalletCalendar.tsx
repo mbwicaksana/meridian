@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, asRows, number, pct, text, type RecordValue } from "./api";
 import { Panel, PageHeader, LoadingState, ErrorState } from "./components";
-import { DownloadPnlCard, cardNumber, cardTime } from "./PnlCard";
+import { DownloadPnlCard, cardNumber } from "./PnlCard";
 import { CalendarSwitch, MonthNavigation, type CalendarView } from "./CalendarControls";
 
 const localDate = () => new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10);
@@ -108,7 +108,11 @@ export function WalletCalendar() {
         <div><dt>Recorded withdrawals</dt><dd>{sol(chosen.withdrawals_lamports)}</dd></div>
       </>}
     </dl>
-    {chosen?.status === "captured" && !!chosen.previous_date && dailyChange !== null && <DownloadPnlCard data={{ title: "Daily wallet change", date: `Report ${selected} · Snapshot ${cardTime(chosen.captured_at)}`, value: dailyChange / 1e9, unit: "SOL", filename: `meridian-wallet-${selected}.png` }} disabledReason={query.isError ? "Snapshot could not be refreshed." : undefined} />}
+    {chosen?.status === "captured" && !!chosen.previous_date && dailyChange !== null && <DownloadPnlCard data={{
+      kind: 'wallet', title: 'Daily wallet change', date: selected,
+      value: dailyChange / 1e9, unit: 'SOL', filename: `meridian-wallet-${selected}.png`,
+      returnPct: cardNumber(chosen.delta_pct), capturedAt: text(chosen.captured_at),
+    }} disabledReason={query.isError ? "Snapshot could not be refreshed." : undefined} />}
   </section>;
   return <div className="page wallet-page"><PageHeader eyebrow="Wallet" title="Wallet Calendar" intro="Daily SOL balance changes · WIB" actions={<button className="button secondary" aria-expanded={showFlows} aria-controls="wallet-flows" onClick={() => setShowFlows(!showFlows)}>{showFlows ? "Hide transfers" : "Deposits & withdrawals"}</button>} />
     {showFlows && <section id="wallet-flows"><Panel title="Deposits & withdrawals" kicker="Keep your daily change accurate">

@@ -651,6 +651,9 @@ button.calendar-day.active { border-color: var(--primary); box-shadow: inset 0 0
 .currency-switch button { flex: 1; min-height: 38px; }
 .currency-switch button[aria-pressed="true"] { color: var(--primary-active); box-shadow: inset 0 -2px var(--primary); }
 .calendar-detail-summary dd { overflow-wrap: anywhere; }
+.pnl-export .button-row { gap: 8px; }
+.pnl-export .button { padding-inline: 12px; text-transform: none; }
+.pnl-export img { display: block; width: min(100%, 470px); height: auto; margin-top: 16px; border-radius: 10px; }
 .result-callout .signed { text-align: right; }
 @media (max-width: 470px) {
   .result-callout { grid-template-columns: 1fr; gap: 6px; padding: 16px; }
