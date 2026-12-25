@@ -239,7 +239,7 @@ if (isMain) {
   if (s.fixedSlotAllocation.enabled) {
     let baseline;
     try { baseline = readWalletBaseline(getWalletAddress()); } catch { /* admission verifies wallet identity */ }
-    log('startup', `Wallet Calendar sizing: ${baseline ? `${baseline.lamports / 1e9} SOL at ${baseline.captured_at}` : 'unavailable'} | refresh when flat=${config.schedule.walletCalendarIntervalMin}m | slots=${config.risk.maxPositions} cap=${config.risk.maxDeployAmount} SOL gas=${config.management.gasReserve} SOL`);
+    log('startup', `Wallet Calendar sizing: ${baseline ? `${baseline.lamports / 1e9} SOL at ${baseline.captured_at}` : 'unavailable'} | capture once after last close | slots=${config.risk.maxPositions} cap=${config.risk.maxDeployAmount} SOL gas=${config.management.gasReserve} SOL`);
   }
   log("startup", `Volume ratios: ${JSON.stringify(s.volumeRatioPolicy)} firstExposure=${JSON.stringify(s.firstExposureSizing)} invalid=${s.entryPolicyInvalid}`);
   log('startup', `Entry guards: ${JSON.stringify(Object.fromEntries(GUARD_KEYS.map(k=>[k,s[k]])))}`);
@@ -298,12 +298,29 @@ import {getPrimaryRpcConnection} from './tools/rpc.js';
 const flipRpc = getPrimaryRpcConnection;
 const flipEvidence=new Map();
 const observeEarlyYield = createYieldObserver(logSnapshot);
-// Calendar and sizing may be due together. Share one bounded observation;
-// never block stop-loss handling or let a late RPC response update the anchor.
+// The finalized root can still precede a just-confirmed withdrawal or swap.
+// Fence the read at the confirmed head observed after the wallet writer exits.
+async function settledBalance(wallet) {
+  const rpc = getPrimaryRpcConnection();
+  const minContextSlot = await withDeployRpcTimeout(()=>rpc.getSlot('confirmed'));
+  if (!Number.isSafeInteger(minContextSlot) || minContextSlot <= 0) throw Error('Invalid settlement slot');
+  for (let i = 0; i < 5; i++) {
+    if (shutdownStarted || walletWriter.busy || walletWriter.emergency) return null;
+    if (await withDeployRpcTimeout(()=>rpc.getSlot('finalized')) >= minContextSlot) {
+      const balance = await withDeployRpcTimeout(()=>rpc.getBalanceAndContext(new PublicKey(wallet),{commitment:'finalized',minContextSlot}));
+      return balance?.context?.slot >= minContextSlot ? balance : null;
+    }
+    if (i < 4) await new Promise(resolve=>setTimeout(resolve,4000));
+  }
+  return null;
+}
+
 async function observeZeroPositions() {
-  const busy = () => shutdownStarted || config.dryRun || process.env.DRY_RUN==='true' ||
-    walletWriter.busy || walletWriter.emergency || _closeInFlightPositions.size || _closeReconciliationPending.size;
-  if (_entryBusy || busy()) return {status:'unavailable'};
+  const disabled = () => shutdownStarted || config.dryRun || process.env.DRY_RUN==='true';
+  const busy = () => disabled() || walletWriter.busy || walletWriter.emergency || _closeInFlightPositions.size || _closeReconciliationPending.size;
+  const pendingClose = () => listPerformancePending().length > 0;
+  if (disabled()) return {status:'disabled'};
+  if (_entryBusy || busy() || pendingClose()) return {status:'unavailable'};
   _entryBusy = true;
   const generation = _cronGeneration;
   try {
@@ -311,21 +328,18 @@ async function observeZeroPositions() {
       getWallet:getWalletAddress, busy:()=>busy() || generation!==_cronGeneration,
       writeRevision:()=>walletWriter.revision,
       scan:()=>withDeployRpcTimeout(()=>getMyPositions({force:true,silent:true,afterInflight:true})),
-      readBalance:wallet=>withDeployRpcTimeout(()=>getPrimaryRpcConnection().getBalanceAndContext(new PublicKey(wallet),'finalized')),
+      readBalance:settledBalance,
       tracked:wallet=>getTrackedPositions(true,wallet),
       reservations:wallet=>getLiveReservationSummary({wallet,create:false}),
-      pendingClose:()=>listPerformancePending().length>0,
+      pendingClose,
     });
   } finally { _entryBusy=false; }
 }
 const walletSnapshotTick = createWalletSnapshots({
-  intervalMinutes:config.schedule.walletCalendarIntervalMin, observe:observeZeroPositions,
+  getWallet:getWalletAddress, tracked:wallet=>getTrackedPositions(false,wallet), observe:observeZeroPositions,
   emit:event=>log('wallet_snapshot',JSON.stringify(event)),
 });
 if (isMain) {
-  // Calendar reporting continues independently of the trading schedule and
-  // blackout. The tick coalesces missed callbacks to the current interval.
-  setInterval(() => walletSnapshotTick()?.catch(() => log("wallet_snapshot", "Snapshot storage unavailable")), 30000).unref();
   const observeLoss = createDailyLossObserver({getWallet:getWalletAddress,getTracked:getTrackedPositions,
     emit:logSnapshot,notify:sendMessage});
   const tick = () => {
@@ -1115,7 +1129,10 @@ export async function runManagementCycle({ silent = false } = {}) {
       log("cron_error", `getMyPositions failed in management cycle: ${e?.message || e}`);
       return null;
     });
-    if (livePositions) writeLivePositions(livePositions.positions);
+    if (livePositions) {
+      writeLivePositions(livePositions.positions);
+      void walletSnapshotTick(livePositions);
+    }
     const protectionScan = selectPositionProtectionScan(livePositions);
     positions = protectionScan?.positions || [];
 
@@ -1465,9 +1482,6 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
   try {
     reloadManagementConfig();
 
-    // Join the clock tick before determining slot size. Startup also checks
-    // immediately so a flat wallet need not wait through a full screening cycle.
-    if (config.screening.fixedSlotAllocation?.enabled) await walletSnapshotTick();
     let exposureAdmission = getExposureEntryAdmissionStatus();
     if (!exposureAdmission.enabled) {
       await reconcileExposureAdmission({ updateAdmission: true });
@@ -1480,24 +1494,10 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
     }
 
     try {
-      [prePositions, preBalance] = await Promise.all([getMyPositions({ force: true }), getWalletBalances()]);
-      if (
-        preBalance?.error ||
-        typeof preBalance?.wallet !== "string" ||
-        !preBalance.wallet.trim() ||
-        typeof preBalance?.sol !== "number" ||
-        !Number.isFinite(preBalance.sol) ||
-        preBalance.sol < 0
-      ) {
-        const quotaBlocked = preBalance?.error_code === "MAX_USAGE_REACHED";
-        throw new Error(
-          quotaBlocked
-            ? "Wallet balance unavailable [MAX_USAGE_REACHED] (Helius RPC quota exceeded — replace RPC key/endpoint); screening blocked until a valid RPC snapshot is available"
-            : "Wallet balance unavailable; screening blocked until a valid RPC snapshot is available",
-        );
-      }
+      prePositions = await getMyPositions({ force: true });
+      const wallet = getWalletAddress();
       const reconciliation = await reconcileExposureAdmission({
-        walletAddress: preBalance.wallet,
+        walletAddress: wallet,
         positionScan: prePositions,
         updateAdmission: true,
       });
@@ -1506,21 +1506,14 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
         log("cron", screenReport.replace(/\n/g, " "));
         return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: reconciliation?.block_code || "exposure_reconciliation_required", blockClass: "transient" });
       }
-      const reservations = getLiveReservationSummary({ wallet: preBalance.wallet });
-      const available = applyLiveDeployReservations(preBalance, prePositions, reservations);
-      prePositions = available.positionScan;
-      preBalance = available.walletBalance;
-      const minRequired = config.management.deployAmountSol + config.management.gasReserve;
-      const isDryRun = process.env.DRY_RUN === "true";
-      if (!isDryRun && preBalance.sol < minRequired) {
-        log("cron", `Screening skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired} needed for deploy + gas)`);
-        screenReport = `Screening skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired} needed for deploy + gas).`;
-        appendDecision({
-          type: "skip",
-          actor: "SCREENER",
-          summary: "Screening skipped",
-          reason: `Insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired})`,
-        });
+      const snapshot = await walletSnapshotTick(prePositions);
+      if (config.screening.fixedSlotAllocation?.enabled && !prePositions.total_positions && snapshot && !['captured','disabled'].includes(snapshot.status)) {
+        screenReport = 'Screening deferred — waiting for a verified flat-wallet baseline.';
+        return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: 'below_deploy_admission', blockClass: 'transient' });
+      }
+      const reservations = getLiveReservationSummary({ wallet });
+      if (prePositions.total_positions + (reservations.reserved_position_slots ?? 0) >= config.risk.maxPositions) {
+        screenReport = 'Screening skipped — deploy sizing blocked (max_positions_reached).';
         return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: "below_deploy_admission" });
       }
     } catch (e) {
@@ -1531,18 +1524,6 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
 
     timers.screeningLastRun = Date.now();
     log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
-    // This is diagnostic only; executor recalculates before authorizing deploy.
-    const currentBalance = preBalance;
-    const sizing = resolveDeploySizing(currentBalance, prePositions, sizingConfigFrom(config));
-    if (sizing.status === "blocked") {
-      screenReport = `Screening skipped — deploy sizing blocked (${sizing.block_code}).`;
-      return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: "below_deploy_admission" });
-    }
-    const deployAmount = sizing.amount_sol;
-    const sizingMode = sizing.status === 'wallet_calendar_allocation' ? 'Wallet Calendar' : sizing.status === "active_position_tier_allocation" ? "active-position tier" : "remaining slots";
-    const sizingDiagnostic = `Sizing mode: ${sizingMode} | ${sizing.allocation_tier} (divisor ${sizing.allocation_divisor})`;
-    log("cron", `Deploy sizing diagnostic: ${sizing.status}, ${deployAmount} SOL (wallet: ${currentBalance.sol} SOL, active positions: ${sizing.active_positions}, reserved slots: ${sizing.reserved_position_slots}, tier: ${sizing.allocation_tier}, divisor: ${sizing.allocation_divisor}, deployable free: ${sizing.deployable_free_sol} SOL, canonical amount: ${sizing.canonical_amount_sol} SOL)` +
-      (sizing.calendar_captured_at ? ` Calendar: ${sizing.calendar_balance_lamports/1e9} SOL at ${sizing.calendar_captured_at}` : ''));
 
     // Fetch top candidates via shared discovery cache, then recon each sequentially with a small delay to avoid 429s
     const topCandidates = await getTopCandidates({ limit: 10, consumer: "screening", forceFresh: Boolean(opportunityTrigger) }).catch((e) => ({ _error: e }));
@@ -1639,6 +1620,45 @@ export async function runScreeningCycle({ silent = false, caller = "direct", opp
       });
       return wantsStructured ? structuredResult : screenReport;
     }
+
+    // Discovery needs position identities, not a wallet balance. Only price a
+    // real shortlist. The executor still revalidates funds before every entry.
+    try {
+      preBalance = await getWalletBalances();
+      if (preBalance?.error || typeof preBalance?.wallet !== 'string' || !preBalance.wallet.trim() || preBalance.wallet !== prePositions.wallet ||
+          !Number.isFinite(preBalance.sol) || preBalance.sol < 0) {
+        throw new Error(preBalance?.error_code === 'MAX_USAGE_REACHED'
+          ? 'Wallet balance unavailable [MAX_USAGE_REACHED] (Helius RPC quota exceeded — replace RPC key/endpoint); screening blocked until a valid RPC snapshot is available'
+          : 'Wallet balance unavailable; screening blocked until a valid RPC snapshot is available');
+      }
+      const reservations = getLiveReservationSummary({ wallet: preBalance.wallet });
+      const available = applyLiveDeployReservations(preBalance, prePositions, reservations);
+      prePositions = available.positionScan;
+      preBalance = available.walletBalance;
+      const minRequired = config.management.deployAmountSol + config.management.gasReserve;
+      if (process.env.DRY_RUN !== 'true' && preBalance.sol < minRequired) {
+        screenReport = `Screening skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired} needed for deploy + gas).`;
+        log('cron',screenReport);
+        appendDecision({ type:'skip', actor:'SCREENER', summary:'Screening skipped',
+          reason:`Insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired})` });
+        return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: 'below_deploy_admission' });
+      }
+    } catch (e) {
+      screenReport = `Screening pre-check failed: ${e.message}`;
+      log('cron_error',screenReport);
+      return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { status: 'failed', blockCode: 'screening_failed', blockClass: 'transient' });
+    }
+    const currentBalance = preBalance;
+    const sizing = resolveDeploySizing(currentBalance, prePositions, sizingConfigFrom(config));
+    if (sizing.status === "blocked") {
+      screenReport = `Screening skipped — deploy sizing blocked (${sizing.block_code}).`;
+      return screeningReturn(screenReport, wantsStructured, opportunityTrigger, { blockCode: "below_deploy_admission" });
+    }
+    const deployAmount = sizing.amount_sol;
+    const sizingMode = sizing.status === 'wallet_calendar_allocation' ? 'Wallet Calendar' : sizing.status === "active_position_tier_allocation" ? "active-position tier" : "remaining slots";
+    const sizingDiagnostic = `Sizing mode: ${sizingMode} | ${sizing.allocation_tier} (divisor ${sizing.allocation_divisor})`;
+    log("cron", `Deploy sizing diagnostic: ${sizing.status}, ${deployAmount} SOL (wallet: ${currentBalance.sol} SOL, active positions: ${sizing.active_positions}, reserved slots: ${sizing.reserved_position_slots}, tier: ${sizing.allocation_tier}, divisor: ${sizing.allocation_divisor}, deployable free: ${sizing.deployable_free_sol} SOL, canonical amount: ${sizing.canonical_amount_sol} SOL)` +
+      (sizing.calendar_captured_at ? ` Calendar: ${sizing.calendar_balance_lamports/1e9} SOL at ${sizing.calendar_captured_at}` : ''));
 
     if (passing.length <= 1 && gmgnStageCounts) {
       const funnelBlock = buildGmgnFunnelReport(gmgnStageCounts, gmgnAllFiltered, { fromStage: 2 });
@@ -2177,14 +2197,18 @@ Summarize the current portfolio health, total fees earned, and performance of al
     // Include sync-auto-closed records so rediscovery can restore monitoring.
     _pnlPollBusy = true;
     try {
-      if (getTrackedPositions(false, getWalletAddress()).length === 0) return;
+      const registry = getTrackedPositions(false, getWalletAddress());
+      if (!registry.length) return;
       reloadManagementConfig();
       const result = await getMyPositions({ force: true, silent: true }).catch((e) => {
         log("cron_error", `getMyPositions failed in PnL poller: ${e?.message || e}`);
         return null;
       });
       if (shutdownStarted || generation !== _cronGeneration) return;
-      if (result) writeLivePositions(result.positions);
+      if (result) {
+        writeLivePositions(result.positions);
+        void walletSnapshotTick(result,registry);
+      }
       const protectionScan = selectPositionProtectionScan(result);
       // A missing position or a failed scan revokes authorization for in-flight rebroadcasts.
       flipEvidence.clear();
@@ -3704,6 +3728,7 @@ if (isMain && isTTY) {
 
   // Always start autonomous cycles on launch
   launchCron();
+  void walletSnapshotTick();
   maybeRunMissedBriefing().catch(() => { });
 
   startPolling(telegramHandler);
@@ -3978,6 +4003,7 @@ Focus on: hold duration, entry/exit timing, what win rates look like, whether sc
   void runPendingCloseRecovery("startup_pending_close_reconciliation");
   startPendingCloseRecoveryTimer();
   startCronJobs();
+  void walletSnapshotTick();
   maybeRunMissedBriefing().catch(() => { });
   startPolling(telegramHandler);
   // Kick one screening cycle after startup (doc §3.6)

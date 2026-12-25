@@ -44,7 +44,6 @@ export function WalletCalendar() {
     finally { setSaving(false); }
   }
   const query = useQuery({ queryKey: ["/api/wallet-calendar"], queryFn: () => api<RecordValue>("/api/wallet-calendar"), refetchInterval: 30000 });
-  const interval = cardNumber(query.data?.interval_minutes) ?? 5;
   const history = asRows(query.data?.days);
   const activeWallet = [...history].reverse().find(row => row.status === 'captured')?.wallet;
   const rows: RecordValue[] = history.filter(row => !row.wallet || row.wallet === activeWallet).map(row => ({ ...row, snapshot_date: row.date, date: row.report_date ?? legacyReportDate(row.date),
@@ -128,7 +127,7 @@ export function WalletCalendar() {
     <section className="panel wallet-summary" aria-label="All-time wallet summary">
       <p className="eyebrow">Verified balance · Deploy baseline</p>
       <strong className="wallet-balance">{sol(snapshotBalance)}</strong>
-      <p className="muted">{last ? `Last captured ${time(last.captured_at)}` : 'Waiting for the first verified balance'} · Checked every {interval} min when no positions are open.</p>
+      <p className="muted">{last ? `Last captured ${time(last.captured_at)}` : 'Waiting for the first verified balance'} · Updates once after the last position closes.</p>
       {snapshotBalance !== null && pendingTransfers !== null && pendingTransfers !== 0 &&
         <p className="muted">Snapshot + recorded transfers: {sol(snapshotBalance + pendingTransfers)}. The baseline updates at the next verified capture.</p>}
       <dl className="pnl-month-summary">
@@ -138,7 +137,7 @@ export function WalletCalendar() {
         <div><dt>Remaining profit</dt><dd className={tone(remainingProfit)}>{sol(remainingProfit)}</dd></div>
       </dl>
     </section>
-    <Panel title="Daily change" kicker={`SOL · Every ${interval} min · WIB (UTC+7)`} action={<CalendarSwitch view={view} onChange={setView} />}>
+    <Panel title="Daily change" kicker="SOL · WIB (UTC+7)" action={<CalendarSwitch view={view} onChange={setView} />}>
       <MonthNavigation label={monthLabel} move={move} canAdvance={month < today.slice(0, 7)} />
       {view === "calendar" ? <>
         <div className="calendar-grid" role="grid" aria-label={`Daily SOL changes for ${monthLabel}`}>
@@ -167,7 +166,7 @@ export function WalletCalendar() {
           {selected === date && detail}
         </div>)}
       </div>}
-      <details><summary>How it works</summary><p>Meridian checks every {interval} minutes. When no positions are open, the finalized native SOL balance updates today’s entry and the deploy baseline. Open positions or unavailable data leave the last verified balance in place. Each day compares its latest capture to the previous available day, using WIB dates.</p><p>Daily changes exclude recorded external transfers. Unrecorded transfers and network fees affect the result. Wallet balance changes differ from settled trading profit.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
+      <details><summary>How it works</summary><p>After the last position closes and settlement completes, Meridian saves the verified SOL balance for today and uses it as the deploy baseline. It waits for another position to open and close before updating again. Each day compares its last capture with the previous available day in WIB.</p><p>Daily changes exclude recorded external transfers. Unrecorded transfers and network fees affect the result. Wallet balance changes differ from settled trading profit.</p><p>Initial balance: {sol(first?.lamports)}. Total Profit sums adjusted changes through the latest snapshot, across all months for this wallet. Total Withdrawn includes all verified withdrawals recorded since its baseline, including transfers after the latest snapshot. Remaining Profit is Total Profit minus Total Withdrawn and can be negative if withdrawals include original capital.</p></details>
     </Panel></>}
   </div>;
 }

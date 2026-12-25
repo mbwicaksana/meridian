@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { atomicWriteJson } from './utils/atomic-write.js';
+import { assertCompletePositionScan } from './portfolio-report.js';
 
 export const walletDate = (now) => new Date(now + 7 * 3600000).toISOString().slice(0, 10);
 export const WALLET_CALENDAR_FILE = new URL('./wallet-snapshots.json', import.meta.url);
@@ -42,13 +43,9 @@ export function fixedSlotSettings(raw = {enabled:false}) {
   return {enabled:raw.enabled,baseline:'wallet_calendar'};
 }
 
-export function calendarIntervalMinutes(value) {
-  return Number.isSafeInteger(value) && value > 0 && value <= 60 && 60 % value === 0 ? value : 5;
-}
-
 // Replace only the current WIB report. The previous day's closing balance is
 // immutable, so all intraday transfers remain in the same adjustment window.
-function recordCapture(file, result, time, now, minutes) {
+function recordCapture(file, result, time, now) {
   const {wallet,lamports,slot,captured_at} = result;
   const at = Date.parse(captured_at);
   if (typeof wallet !== 'string' || !wallet.trim() || !Number.isSafeInteger(lamports) || lamports < 0 ||
@@ -78,28 +75,69 @@ function recordCapture(file, result, time, now, minutes) {
     }
   }
   data.days.push(record);
-  data.interval_minutes = minutes;
+  delete data.interval_minutes;
+  data.capture_mode = 'once_when_flat';
   atomicWriteJson(file,data);
   return {status:'captured',report_date:date,captured_at,lamports,finalized_slot:slot};
 }
 
-export function createWalletSnapshots({ file = WALLET_CALENDAR_FILE, observe, now = Date.now,
-  intervalMinutes = 5, emit = () => {} }) {
+// Existing position observations drive this latch. A saved capture also covers
+// restarts and midnight unless the registry records a later close (including a
+// whole open/close cycle between polls). Only failed captures schedule a retry.
+export function createWalletSnapshots({ file = WALLET_CALENDAR_FILE, observe, getWallet, tracked,
+  now = Date.now, emit = () => {}, retryMs = 30_000 }) {
   if (file instanceof URL) file = fileURLToPath(file);
-  const minutes = calendarIntervalMinutes(intervalMinutes);
-  let flight, lastBucket;
-  return function tick() {
-    if (flight) return flight;
-    const time = now(), bucket = Math.floor(time/(minutes*60_000));
-    if (bucket <= lastBucket) return;
-    lastBucket = bucket;
-    flight = Promise.resolve().then(observe).then(result=>{
-      if (result.status!=='ready') return {status:result.status};
-      return recordCapture(file,result,time,now(),minutes);
+  const cycles = new Map();
+  function tick(scan, registry) {
+    const time = now();
+    let wallet, positions;
+    try {
+      wallet = getWallet();
+      if (!wallet) return {status:'unavailable'};
+      if (scan !== undefined) {
+        assertCompletePositionScan(scan,wallet,time);
+        const observed = Date.parse(scan.source_observed_at ?? scan.observed_at);
+        if (scan.source !== 'rpc' || !scan.scan_id || scan.protection_only || scan.reconciliation_pending ||
+            observed > time || time - observed > 30_000) return {status:'unavailable'};
+      }
+      positions = registry ?? tracked(wallet);
+    } catch { return {status:'unavailable'}; }
+    let cycle = cycles.get(wallet);
+    if (!cycle) {
+      const anchor = readWalletBaseline(wallet,time,file);
+      cycle = { captured:anchor?.at ?? 0, armed:!anchor, revision:0 };
+      cycles.set(wallet,cycle);
+    }
+    if (scan?.positions.length || positions.some(p=>!p.closed)) {
+      if (scan?.positions.length && Date.parse(scan.source_observed_at ?? scan.observed_at) <= cycle.captured) return;
+      cycle.armed = true;
+      cycle.revision++;
+      clearTimeout(cycle.retry);
+      cycle.retry = null;
+      return {status:'open_positions'};
+    }
+    if (cycle.flight) return cycle.flight;
+    if (!cycle.armed && !positions.some(p=>p.closed_at && Date.parse(p.closed_at) > cycle.captured)) return;
+    if (cycle.retry) return {status:'retry_pending'};
+    const revision = cycle.revision;
+    cycle.flight = Promise.resolve().then(observe).then(result=>{
+      if (result.status !== 'ready') return {status:result.status};
+      if (result.wallet !== wallet || getWallet() !== wallet || revision !== cycle.revision) return {status:'unavailable'};
+      return recordCapture(file,result,time,now());
     }).catch(()=>({status:'unavailable'})).then(event=>{
+      cycle.armed = event.status !== 'captured';
+      if (!cycle.armed) cycle.captured = Date.parse(event.captured_at);
+      else if (!['open_positions','disabled'].includes(event.status) && revision === cycle.revision) {
+        cycle.retry = setTimeout(()=>{
+          cycle.retry = null;
+          try { if (getWallet() === wallet) void tick(); }
+          catch { /* Resume from the next position scan if the wallet is unavailable. */ }
+        },retryMs).unref();
+      }
       emit(event);
       return event;
-    }).finally(()=>{ flight=null; });
-    return flight;
-  };
+    }).finally(()=>{ cycle.flight=null; });
+    return cycle.flight;
+  }
+  return tick;
 }

@@ -3,7 +3,7 @@ import { recoveryGuardConfig } from "./recovery-guard.js";
 import { closePriorityConfig } from './close-priority.js';
 import { ENTRY_DEFAULTS } from './pool-entry-policy.js';
 import { guardSettings } from './entry-guards.js';
-import { calendarIntervalMinutes, fixedSlotSettings } from './wallet-snapshots.js';
+import { fixedSlotSettings } from './wallet-snapshots.js';
 import { volumePolicy } from './volume-shadow.js';
 import { ageBasedTrailingSettings, normalizeTrailingTiers, legacyTrailingTiers } from "./trailing-tiers.js";
 import path from "path";
@@ -464,7 +464,6 @@ export const config = {
 
   // ─── Scheduling ─────────────────────────
   schedule: {
-    walletCalendarIntervalMin: calendarIntervalMinutes(u.walletCalendarIntervalMin),
     managementIntervalMin:  u.managementIntervalMin  ?? 10,
     screeningIntervalMin:   u.screeningIntervalMin   ?? 30,
     screeningOffsetMin:     u.screeningOffsetMin     ?? 0,

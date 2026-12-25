@@ -4,14 +4,18 @@ Open `/wallet-calendar` to see the last verified native SOL balance, its
 capture time and daily changes. Unconverted tokens and locked rent are not
 included. Recorded transfers since the last capture are shown separately.
 
-Meridian checks every five minutes around the clock, including during entry
-blackout. `walletCalendarIntervalMin` defaults to 5 and accepts positive whole
-divisors of 60. Restart after editing it. A 30-second heartbeat and screening
-share one check per interval. On startup, sizing first reads the last saved
-balance. Screening waits for a due check before calculating its next slot.
+Meridian captures once when the last position closes, including during an entry
+blackout. An empty wallet with no baseline gets its first capture on startup.
+Normal position scans and tracked close times identify the next cycle. A saved
+balance survives restarts, deposits, withdrawals and midnight without another
+balance check while the wallet stays empty. There is no calendar timer after
+success. A failed verification retries after 30 seconds while still eligible.
+Screening waits for a due capture before sizing. Live funds are checked separately
+for eligible candidates and again before signing.
 
 Each capture requires two complete, independent RPC position scans for the
-same wallet, one before and one after the finalized native balance read.
+same wallet, one before and one after the finalized native balance read. The
+finalized slot must reach the confirmed slot observed after wallet writes finish.
 Open positions, pending settlement, unresolved deployment, concurrent wallet
 activity, stale slots and unavailable evidence leave the last capture intact.
 Exits retain priority. External wallet activity cannot be locked by Meridian.
@@ -21,7 +25,7 @@ in `wallet-snapshots.json`. The replacement is atomic; repeated captures update
 the day's balance and time, not the number of days. Each daily change is relative
 to the previous available day's last capture, excluding recorded deposits and
 withdrawals in that interval. The first day is the baseline. No backfill is
-invented if the wallet never becomes flat during a day. A capture after midnight
+invented for a day with no new capture. A capture after midnight
 belongs to the new WIB day. The dashboard refreshes from this file every 30s.
 
 Legacy records without `report_date` belong to the day before `date` (the old

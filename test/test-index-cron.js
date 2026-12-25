@@ -28,7 +28,7 @@ function fixture() {
     clearInterval:timer=>intervals.delete(timer),clearTimeout, migrateLegacyPeaks:noop,pruneClosedPositionsRetainingPending:noop,
     config:{schedule:{managementIntervalMin:10,screeningIntervalMin:5,screeningOffsetMin:0},pnl:{pollIntervalSec:3},management:{stopLossPct:-15}},
     getWalletAddress:()=> 'wallet',getTrackedPositions:()=>Object.values(tracked),getTrackedPosition:id=>tracked[id],
-    getMyPositions:async()=>scan(),selectPositionProtectionScan:result=>result,writeLivePositions:noop,
+    getMyPositions:async()=>scan(),selectPositionProtectionScan:result=>result,writeLivePositions:noop,walletSnapshotTick:noop,
     log:(type,msg)=>{if(type==='cron_error')errors.push(msg);},logSnapshot:s=>ticks.push(s.position),
     isClaimCooldownActive:()=>false,reloadManagementConfig:noop,repairPositionFromExposure:noop,recordPositionSnapshot:noop,
     recordFlipTick:noop,flipRpc:noop,flipHistoryRoot:'',reconcileFlips:async()=>{},getDeterministicCloseRule:()=>null,
@@ -84,6 +84,18 @@ test('pending reconciliation never resubmits; a replaced lifecycle retains its o
   h.writes[0].resolve({success:false,retry_blocked:true,reconciliation_pending:true,close_attempt_id:'one'});
   await new Promise(resolve=>setImmediate(resolve));await h.poll();
   assert.equal(h.writes.length,1);assert.equal(h.tracked.a.close_intent_active,true);assert.deepEqual(h.errors,[]);
+});
+
+test('the protection poll also delivers the last close to the calendar without waiting for screening',async()=>{
+  const h=fixture();const counts=[];
+  h.context.walletSnapshotTick=(result,registry)=>{
+    assert.equal(registry.length,3);
+    counts.push(result.positions.length);
+  };
+  await h.poll();
+  h.tracked.a.closed=true;h.tracked.b.closed=true;await h.poll();
+  h.tracked.c.closed=true;await h.poll();
+  assert.deepEqual(counts,[3,1,0]);assert.deepEqual(h.errors,[]);
 });
 
 test('restart cancels stale reads, removes old audit and poll timers, and coalesces overlapping polls',async()=>{

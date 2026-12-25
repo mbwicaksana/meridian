@@ -261,7 +261,8 @@ function cycleFixture(candidateImpl) {
     checkScreeningBlackout: () => ({ block: false }), reloadManagementConfig() {},
     checkDailyCapEntry: async () => ({ block: false }),
     getExposureEntryAdmissionStatus: () => ({ enabled: true }),
-    getMyPositions: async () => ({ positions: [], total_positions: 0 }),
+    getWalletAddress: () => 'wallet', walletSnapshotTick() {},
+    getMyPositions: async () => ({ wallet: 'wallet', positions: [], total_positions: 0 }),
     getWalletBalances: async () => ({ wallet: "wallet", sol: 4 }),
     reconcileExposureAdmission: async () => ({ success: true }),
     getLiveReservationSummary: () => ({}),
@@ -297,17 +298,25 @@ function cycleFixture(candidateImpl) {
   return { context, notifications, entries: () => entries };
 }
 
-test('screening waits for the shared calendar refresh before reading wallet and sizing',async()=>{
-  const {context}=cycleFixture(async()=>({candidates:[]}));
+test('screening checks funds only for a shortlist and waits for the pending flat capture',async()=>{
+  let candidates=[];
+  const {context}=cycleFixture(async()=>({candidates}));
   const events=[];
   let release;
   context.config.screening.fixedSlotAllocation={enabled:true};
-  context.walletSnapshotTick=()=>new Promise(resolve=>{events.push('check');release=resolve});
   context.getWalletBalances=async()=>{events.push('balance');return {wallet:'wallet',sol:30}};
   context.resolveDeploySizing=()=>{events.push('size');return {status:'blocked',block_code:'max_positions_reached'}};
+  await context.runScreeningCycle({silent:true});
+  assert.deepEqual(events,[]);
+  candidates=[{pool:'pool',name:'TEST',gmgn:true,base:{mint}}];
+  context.walletSnapshotTick=()=>({status:'retry_pending'});
+  assert.match(await context.runScreeningCycle({silent:true}),/waiting for a verified/);
+  assert.deepEqual(events,[]);
+  context.walletSnapshotTick=()=>new Promise(resolve=>{events.push('check');release=resolve});
   const pending=context.runScreeningCycle({silent:true});
+  await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(events,['check']);
-  release();await pending;
+  release({status:'captured'});await pending;
   assert.deepEqual(events,['check','balance','size']);
 });
 

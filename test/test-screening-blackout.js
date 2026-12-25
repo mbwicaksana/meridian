@@ -173,15 +173,14 @@ try {
 }
 
 const indexSource = fs.readFileSync(path.join(ROOT, "index.js"), "utf8");
-const opportunityStart = indexSource.indexOf("async function runOpportunityPollerCycle()");
-const opportunityEnd = indexSource.indexOf("function stopCronJobs", opportunityStart);
-const opportunityBody = indexSource.slice(opportunityStart, opportunityEnd);
-assert.ok(opportunityBody.indexOf('checkScreeningBlackout("opportunity")') < opportunityBody.indexOf("getTopCandidates("));
-
 const screeningStart = indexSource.indexOf("export async function runScreeningCycle");
 const screeningEnd = indexSource.indexOf("function evaluatePnlPollPosition", screeningStart);
 const screeningBody = indexSource.slice(screeningStart, screeningEnd);
-assert.ok(screeningBody.indexOf("checkScreeningBlackout(caller)") < screeningBody.indexOf("_screeningBusy = true"));
+// Scheduled and opportunity-triggered discovery now share runScreeningCycle.
+const blackout = screeningBody.indexOf('checkScreeningBlackout(caller)');
+assert.ok(blackout >= 0 && blackout < screeningBody.indexOf('_screeningBusy = true'));
+assert.ok(blackout < screeningBody.indexOf('getTopCandidates('));
+assert.ok(blackout < screeningBody.indexOf('getWalletBalances('));
 
 const managementStart = indexSource.indexOf("export async function runManagementCycle");
 const managementEnd = indexSource.indexOf("export async function runScreeningCycle", managementStart);
