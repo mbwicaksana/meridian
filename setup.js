@@ -208,7 +208,7 @@ const PRESETS = {
 };
 
 for (const file of [CONFIG_PATH, GMGN_CONFIG_PATH]) {
-  if (!fs.existsSync(file)) throw new Error(`Required root configuration missing: ${file}. Restore it from the installation archive before running setup.`);
+  if (!fs.existsSync(file)) throw new Error(`Required root configuration missing: ${file}. On a new installation, run npm run init:local first.`);
 }
 const existing = fs.existsSync(CONFIG_PATH)
   ? JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"))

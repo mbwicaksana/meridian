@@ -8,6 +8,8 @@
     "meridian": "cli.js"
   },
   "scripts": {
+    "init:local": "node scripts/init-local.js",
+    "check:config": "node scripts/check-config.js",
     "setup": "node setup.js",
     "env:encrypt": "node scripts/envrypt.js encrypt",
     "start": "bash run-meridian.sh start",

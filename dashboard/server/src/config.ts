@@ -19,7 +19,7 @@ function booleanEnv(value: string | undefined, fallback = false): boolean {
 }
 
 function safeExecutable(value: string | undefined): string {
-  const executable = value ?? "/home/bayu/.local/bin/pm2";
+  const executable = value ?? path.join(path.dirname(process.execPath), "pm2");
   if (!/^(?:\/[A-Za-z0-9_.-]+)+$/.test(executable)) throw new Error("MERIDIAN_PM2_BIN must be an absolute executable path");
   return executable;
 }

@@ -1,23 +1,18 @@
 # PM2 Recovery
 
-For the staged 2.8.0 release, both processes require Node >=22.13.0. Follow
-`prds/meridian-v2.8.0-rollout-record.md` before any restart: observation migration
-selection and a fresh empty-position/accounting preflight are required. The
-2.8.0 cutover was blocked by an open position and has not been performed.
-
-Status: deployed on 2026-09-14 UTC (2026-09-15 WIB), following operator approval.
-Meridian and its dashboard now run directly in the existing shared PM2 daemon.
-The old agent and dashboard were stopped gracefully, not force-killed.
+For a fresh install, follow [Installation](installation.md) or
+[Panduan instalasi](installation.id.md). The two processes use Node >=22.13.0.
+The deployment evidence at the end describes a past installation.
 
 ## Process Contract
 
 - Fixed names: `meridian` and `meridian-dashboard`. Dashboard lifecycle controls
-  target `meridian` through `/home/bayu/.local/bin/pm2`, not tmux.
+  target `meridian` through the PM2 executable configured at startup.
 - Both use one fork instance, repo-root working directory, automatic restart,
-  and `/home/bayu/.hermes/node/bin/node`. Build the dashboard separately before
+  and the Node executable loading the ecosystem. Build the dashboard before
   deployment; its entry point is `dashboard/server/dist/src/index.js`.
-- Dashboard binds to `100.106.76.108:3101`; lifecycle control is enabled. Confirm
-  that address and the dashboard's access controls before deployment.
+- Dashboard defaults to `127.0.0.1:3101`; lifecycle control is opt-in.
+  Preserve any required private network settings when recreating an existing registration.
 - Crash restart delay begins at 1 second and grows exponentially to PM2's
   default 15-second cap. `min_uptime` is 30 seconds and `max_restarts` is 100.
   Repeated unstable starts can eventually enter `errored` and require operator
@@ -33,7 +28,7 @@ The old agent and dashboard were stopped gracefully, not force-killed.
 
 ## Routine Controls
 
-After an explicitly approved migration, `./run-meridian.sh start` starts only
+`bash run-meridian.sh start` starts only
 `meridian` from the ecosystem; `stop` and `restart` target the verified PM2 ID.
 `status` prints only Meridian's allowlisted process metadata, not environments.
 The shared helper refuses duplicate registrations, wrong scripts/working
@@ -46,7 +41,7 @@ as an offline validation step.
 `meridian start` delegates to the same adapter and returns after PM2's command,
 not after the agent exits. It rejects flags and extra arguments rather than
 silently ignoring `--dry-run` or `--silent`. The adapter supplies only fixed
-public HOME, PM2_HOME, and PATH values; it does not forward CLI-loaded secrets
+HOME, PM2_HOME, a minimal PATH and the resolved PM2 path; it does not forward CLI-loaded secrets
 or shell trading overrides. Configure the managed application's existing
 protected settings before starting. A dry-run flag is not a safe live PM2 test.
 
@@ -72,9 +67,9 @@ validate crash recovery by killing real trading processes.
    PM2. A stale PID file or detached terminal alone is not proof it is gone.
    Likewise confirm no old dashboard still occupies port 3101.
 4. Only then use the fixed adapter for Meridian and, separately,
-   `/home/bayu/.local/bin/pm2 start /home/bayu/meridian/ecosystem.config.cjs --only meridian-dashboard`
-   for the dashboard, as user `bayu` with `PM2_HOME=/home/bayu/.pm2` and the PATH
-   specified in the ecosystem. Do not export credentials into the invoking
+   `MERIDIAN_PM2_BIN="$(command -v pm2)" pm2 start ecosystem.config.cjs --only meridian-dashboard`
+   from the repository root, as the same user with `PM2_HOME=$HOME/.pm2`.
+   Do not export credentials into the invoking
    shell; PM2 can persist inherited environment. Use the apps' protected config.
 5. Confirm the intended apps and states without `pm2 describe`, `env`, or raw
    JSON/environment dumps. Review the desired state of the other PM2 apps too.
@@ -83,8 +78,8 @@ validate crash recovery by killing real trading processes.
 
 ## Boot Recovery
 
-`ops/pm2-bayu.service` is the user-unit template installed at
-`~/.config/systemd/user/pm2-bayu.service`. It uses
+The legacy `ops/pm2-bayu.service` is host-specific. New installs should use
+the `pm2 startup` instructions in the installation guide. The legacy unit uses
 `pm2 resurrect` to restore the saved list and `pm2 kill` on service stop.
 It supervises the **whole shared PM2 daemon**, including other existing apps.
 Do not stop/restart that daemon or enable a competing supervisor to deploy
@@ -95,7 +90,7 @@ and agree on ownership of the already-running daemon. Do not blindly replace a
 unit or run `enable --now`. In the approved window, place the reviewed template
 at the user-unit path, run `systemctl --user daemon-reload`, and enable the
 chosen single unit for future boots only. Running without a login may require
-administrator-approved lingering for `bayu`. Resurrection uses the last saved
+administrator-approved lingering for the service account. Resurrection uses the last saved
 list, not a fresh evaluation of this ecosystem; changes need an explicit apply
 and approved save. A systemd stop can terminate all shared apps, so shutdown
 timeout policy must also accommodate the other apps before installing the unit.

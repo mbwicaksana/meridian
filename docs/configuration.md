@@ -9,9 +9,12 @@
 | Credentials and RPC URLs | .env | config.js, .env.example |
 | Dashboard environment | dashboard environment | dashboard/.env.example |
 
-The root JSON files are shipped and used directly by setup and runtime. Do not
-copy values from archived examples or another server. Setup merges user changes
-into these files. Keep changes as valid JSON with the correct types.
+On a fresh checkout, run `npm run init:local` to copy
+[user-config.example.json](../user-config.example.json) and
+[gmgn-config.example.json](../gmgn-config.example.json) to their local names.
+The examples use live trading settings. `npm run setup` optionally edits the
+local copies. `npm run check:config` checks the local files before startup.
+See [English installation](installation.md) or [Panduan instalasi](installation.id.md).
 
 ## Deployment sizing
 

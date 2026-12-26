@@ -384,7 +384,7 @@ test('PM2 loader resolves the configured binary and constructs a silent API inst
         return { custom: class { constructor(options) { this.options = options; } } };
       },
     });
-    assert.deepEqual(calls, [configured || '/home/bayu/.local/bin/pm2', '/install/pm2']);
+    assert.deepEqual(calls, [configured || path.join(path.dirname(process.execPath), 'pm2'), '/install/pm2']);
     assert.deepEqual(instance.options, { pm2_home: '/custom/pm2-home', silent: true });
   }
 });

@@ -1,20 +1,24 @@
 # Meridian documentation
 
+[Project overview](../README.md) · [Bahasa Indonesia](../README.id.md) · [Panduan instalasi](installation.id.md)
+
 ## Start here — installation and tuning
 
-1. [Installation](installation.md): root configs, environment and startup.
+1. [Installation](installation.md): dependencies, local files, credentials, PM2 and dashboard startup.
 2. [Configuration](configuration.md): which file owns each setting and how to tune.
 3. [Environment credentials](ENV-CREDENTIALS.md): credentials and restart requirements.
 4. [Deterministic runtime](DETERMINISTIC-LIVE.md): current orchestration contract.
 5. [PM2 operations and recovery](pm2-recovery.md).
 6. [Automatic range offsets](auto-bins-offset.md): per-bin-step widening experiment.
 
-## Authority
+## Configuration sources
 
 Read package.json for version/Node requirements. Read this installation's root
 user-config.json and gmgn-config.json for selected settings; config.js and the
 implementing code determine effective behavior. Documentation does not override
-them. There are no separate defaults/ JSON templates. Each server owns its configs.
+them. On a new installation, `npm run init:local` copies the shared
+[user](../user-config.example.json) and [GMGN](../gmgn-config.example.json)
+templates. Each server owns its local files.
 Current main-path orchestration is deterministic; legacy LLM instructions are not
 supported trading interfaces. Do not restore daily profit caps or old fixed
 blackout/sizing values from historical documents.

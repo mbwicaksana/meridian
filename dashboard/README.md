@@ -1,5 +1,7 @@
 # Meridian Dashboard
 
+[Install from scratch](../docs/installation.md) · [Panduan instalasi](../docs/installation.id.md) · [Server API](server/README.md)
+
 Local-first operations dashboard for Meridian. It indexes immutable trade history into SQLite, reads redacted runtime ledgers, streams the current agent log over SSE, and provides allowlisted PM2 status and lifecycle control.
 
 ## Stack
@@ -14,8 +16,6 @@ Local-first operations dashboard for Meridian. It indexes immutable trade histor
 The production agent is the fixed PM2 application `meridian`. Dashboard lifecycle
 controls and runtime status use that application as their sole authority.
 Do not start a second Meridian process through tmux, npm, cron, or another supervisor.
-
-The visual system follows `../DESIGN.md`: warm cream canvas, coral controls, serif headings, compact sans-serif operational copy, and dark code surfaces.
 
 ## Safety Boundary
 
@@ -32,29 +32,29 @@ The visual system follows `../DESIGN.md`: warm cream canvas, coral controls, ser
 
 ## Development
 
-```bash
-cd /home/bayu/meridian/dashboard
-npm install
-npm run dev:server
-npm run dev:client
-```
+From a new checkout, run `npm ci` and `npm run init:local` in the repository
+root first. The dashboard needs the local JSON files and trade index, even
+before the first close. From the root, run `npm ci --prefix dashboard` and
+then use separate terminals for `npm --prefix dashboard run dev:server` and
+`npm --prefix dashboard run dev:client`. Stop any production dashboard on
+the same port before starting the development server.
 
 Open `http://127.0.0.1:5173`. Vite proxies `/api` to `http://127.0.0.1:3101`.
 
 ## Production Build
 
 ```bash
-cd /home/bayu/meridian/dashboard
-npm install
-npm run test
-npm run typecheck
-npm run build
-npm start
+npm ci --prefix dashboard
+npm --prefix dashboard run build
+MERIDIAN_PM2_BIN="$(command -v pm2)" pm2 start ecosystem.config.cjs --only meridian-dashboard
+curl -fsS http://127.0.0.1:3101/health
 ```
 
-The Fastify server serves `client/dist` and the API from the configured dashboard host. This installation binds to the host's Tailscale IPv4 at `http://100.106.76.108:3101` so it is reachable from tailnet devices without listening on LAN or public interfaces.
-
-When MagicDNS is available, `http://think:3101` or `http://think.tailc50d67.ts.net:3101` can also be used. Direct Tailscale-IP access is the most deterministic fallback.
+Run these commands from the initialized repository root. Fastify serves the
+client and API on `http://127.0.0.1:3101` by default. Use the SSH tunnel in
+the installation guide for remote access. Pass any overrides from
+[`dashboard/.env.example`](.env.example) to the dashboard process explicitly.
+After rebuilding, run `pm2 restart meridian-dashboard` to register the new assets.
 
 ## Lifecycle Ownership
 

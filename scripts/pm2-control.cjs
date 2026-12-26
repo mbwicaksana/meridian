@@ -152,7 +152,7 @@ function scanLiveAgents({ fsImpl = fs } = {}) {
 
 function loadPm2({ env = process.env, fsImpl = fs, requireModule = require } = {}) {
   const modulePath = path.resolve(
-    path.dirname(fsImpl.realpathSync(env.MERIDIAN_PM2_BIN || '/home/bayu/.local/bin/pm2')),
+    path.dirname(fsImpl.realpathSync(env.MERIDIAN_PM2_BIN || path.join(path.dirname(process.execPath), 'pm2'))),
     '..',
   );
   const api = requireModule(modulePath);

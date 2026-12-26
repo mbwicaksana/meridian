@@ -1,5 +1,7 @@
-const NODE_BIN_DIR = '/home/ubuntu/.nvm/versions/node/v22.23.3/bin';
-const path = `${NODE_BIN_DIR}:/usr/local/bin:/usr/bin:/bin`;
+const { dirname, join } = require('node:path');
+const nodeDir = dirname(process.execPath);
+const pm2Bin = process.env.MERIDIAN_PM2_BIN || join(nodeDir, 'pm2');
+const path = [...new Set([nodeDir, dirname(pm2Bin), '/usr/local/bin', '/usr/bin', '/bin'])].join(':');
 
 module.exports = {
   apps: [
@@ -7,7 +9,7 @@ module.exports = {
       name: 'meridian',
       cwd: __dirname,
       script: 'index.js',
-      interpreter: `${NODE_BIN_DIR}/node`,
+      interpreter: process.execPath,
       exec_mode: 'fork',
       instances: 1,
       autorestart: true,
@@ -22,7 +24,7 @@ module.exports = {
       name: 'meridian-dashboard',
       cwd: __dirname,
       script: 'dashboard/server/dist/src/index.js',
-      interpreter: `${NODE_BIN_DIR}/node`,
+      interpreter: process.execPath,
       exec_mode: 'fork',
       instances: 1,
       autorestart: true,
@@ -32,11 +34,11 @@ module.exports = {
       kill_timeout: 60000,
       env: {
         PATH: path,
-        DASHBOARD_HOST: '100.97.132.31',
-        DASHBOARD_PORT: '3101',
+        DASHBOARD_HOST: process.env.DASHBOARD_HOST || '127.0.0.1',
+        DASHBOARD_PORT: process.env.DASHBOARD_PORT || '3101',
         MERIDIAN_ROOT: __dirname,
-        MERIDIAN_LIFECYCLE_ENABLED: 'true',
-        MERIDIAN_PM2_BIN: `${NODE_BIN_DIR}/pm2`,
+        MERIDIAN_LIFECYCLE_ENABLED: process.env.MERIDIAN_LIFECYCLE_ENABLED === 'true' ? 'true' : 'false',
+        MERIDIAN_PM2_BIN: pm2Bin,
       },
     },
   ],

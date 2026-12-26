@@ -11,7 +11,7 @@ Read-mostly Fastify API for Meridian dashboard data. Runtime files are never mod
 | `MERIDIAN_ROOT` | repository root | Meridian runtime data root |
 | `DASHBOARD_DB_PATH` | `dashboard/server/data/read-model.sqlite` | SQLite read model |
 | `MERIDIAN_LIFECYCLE_ENABLED` | `false` | Enables lifecycle endpoints only when exactly `true` |
-| `MERIDIAN_PM2_BIN` | `/home/bayu/.local/bin/pm2` | Absolute PM2 executable path used by the fixed control helper |
+| `MERIDIAN_PM2_BIN` | `pm2` alongside the Node executable | Absolute PM2 executable path used by the fixed control helper |
 
 Runtime status and lifecycle routes use `scripts/pm2-control.cjs` for the fixed
 PM2 application `meridian`. The helper verifies the registration's name, script,
