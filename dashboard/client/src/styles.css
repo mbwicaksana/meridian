@@ -596,9 +596,18 @@ tr.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -
 
 /* v2.6.2 performance calendar: per-day realized P&L on the WIB local day. */
 
-.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)) minmax(128px, 1.35fr); gap: 6px; }
 .calendar-weekday { padding: 6px 4px; color: var(--muted); font-size: 9px; font-weight: 600; text-align: center; text-transform: uppercase; }
 .calendar-blank { min-height: 68px; }
+.calendar-week-heading { color: var(--primary-active); letter-spacing: .08em; }
+.calendar-week-net { display: flex; align-items: center; justify-content: space-between; gap: 4px 10px;
+  flex-wrap: wrap; min-width: 0; padding: 9px 12px; background: var(--canvas); border: 1px solid var(--border-strong);
+  border-radius: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.calendar-week-net > span { color: var(--muted); font-size: 11px; font-weight: 500; }
+.calendar-week-net strong { font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.calendar-grid .calendar-week-net { grid-column: 8; flex-direction: column; justify-content: center; text-align: center; padding-inline: 5px; }
+.calendar-grid .week-prefix { display: none; }
+.pnl-day-list .calendar-week-net:not(:first-child) { margin-top: 16px; }
 
 .calendar-day { display: flex; flex-direction: column; gap: 3px; min-height: 68px; min-width: 0; padding: 8px 9px;
   border: 1px solid var(--hairline); border-radius: 8px; background: var(--soft); color: var(--body);
@@ -661,7 +670,10 @@ button.calendar-day.active { border-color: var(--primary); box-shadow: inset 0 0
   .result-callout strong { font-size: 30px; }
 }
 .pnl-month { display: flex; justify-content: space-between; align-items: center; margin: 0 0 18px; color: var(--ink); font-size: 15px; }
-.pnl-month .button { width: 42px; padding: 0; font-size: 22px; line-height: 1; }
+.pnl-month .button { flex: 0 0 42px; padding: 0; font-size: 22px; line-height: 1; }
+.pnl-month-label { display: grid; gap: 5px; min-width: 0; text-align: center; }
+.wallet-month-net { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.wallet-month-net strong { font-size: 13px; font-weight: 600; }
 .pnl-month-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; padding: 16px 0; margin: 0 0 14px; border-block: 1px solid var(--hairline); }
 .pnl-month-summary dt { color: var(--muted); font-size: 11px; }
 .pnl-month-summary dd { font-size: 15px; font-weight: 600; margin: 4px 0 0; overflow-wrap: anywhere; }
@@ -673,7 +685,10 @@ button.calendar-day.active { border-color: var(--primary); box-shadow: inset 0 0
 .pnl-day-list button span[aria-hidden] { font-size: 16px; text-align: right; }
 .pnl-day-list .calendar-detail { margin: 8px 0; }
 @container (max-width: 780px) {
-  .calendar-grid { gap: clamp(3px, 1cqw, 6px); }
+  .calendar-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: clamp(3px, 1cqw, 6px); }
+  .calendar-week-heading { display: none; }
+  .calendar-grid .calendar-week-net { grid-column: 1 / -1; flex-direction: row; justify-content: space-between; padding: 7px 10px; margin-bottom: 6px; }
+  .calendar-grid .week-prefix { display: inline; }
   .calendar-day, .calendar-blank { min-height: clamp(50px, 15cqw, 64px); }
   .calendar-day { padding: 5px 0; align-items: center; justify-content: center; gap: 6px; text-align: center; border-radius: 7px; }
   .calendar-weekday { padding: 6px 0; }
@@ -707,7 +722,7 @@ button.calendar-day.active { border-color: var(--primary); box-shadow: inset 0 0
   .panel-head { gap: 14px; margin-bottom: 16px; }
   :is(.performance-page, .wallet-page) .panel-head { align-items: flex-start; flex-direction: column; }
   .panel h2 { font-size: 1.55rem; }
-  .performance-page .chart { height: clamp(176px, 52vw, 250px); }
+  :is(.performance-page, .wallet-page) .chart { height: clamp(176px, 52vw, 250px); }
   .performance-page .split { gap: 0; }
   .performance-page .definition-list > div { grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 12px; }
   .performance-page .definition-list dt { font-size: 12px; overflow-wrap: anywhere; }

@@ -1,9 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
-import type { EChartsOption } from "echarts";
 import { api, asRecord, asRows, dateTime, timeOnly, humanizeCode, number, numeric, pct, queryString, ratePct, text, usd, type RecordValue } from "./api";
-import { Chart, DataTable, Drawer, EmptyState, ErrorState, JsonEvidence, LoadingState, Metric, PageHeader, Panel, Signed, StatusBadge, type SortDirection } from "./components";
+import { DataTable, Drawer, EmptyState, ErrorState, JsonEvidence, LoadingState, Metric, PageHeader, Panel, Signed, StatusBadge, type SortDirection } from "./components";
+import { CumulativePnl } from "./CumulativePnl";
 import { PerformanceCalendar } from "./PerformanceCalendar";
 import { Coverage, money, returnPct, useReportingCurrency, type Currency } from './ReportingCurrency';
 import { ClosePathSection, LiveRangeBadge } from "./ClosePath";
@@ -247,35 +247,15 @@ function TradeDrawer({ trade, unit, onClose }: { trade: RecordValue; unit:Curren
   </Drawer>;
 }
 
-const curveDate = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Jakarta", day: "numeric", month: "short" });
-const curveAmount = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
-
 export function PerformancePage() {
   const {unit, selector, ready} = useReportingCurrency();
   const query = useApi(ready ? `/api/performance?currency=${unit}` : '', ["series", "trades", "points"],60_000);
   const rows = query.data?.rows ?? [];
   const summary = query.data?.record ?? {};
-  const option = useMemo<EChartsOption>(() => ({
-    animation: false,
-    grid: { left: 2, right: 6, top: 10, bottom: 4, outerBoundsMode: "same" },
-    tooltip: { trigger: "axis", confine: true, valueFormatter: value => money(value,unit) },
-    xAxis: {
-      type: "category", boundaryGap: false,
-      data: rows.map(row => text(find(row, "date", "timestamp", "closed_at"))),
-      axisLabel: { color: "#8e8b82", fontSize: 10, hideOverlap: true, margin: 12,
-        formatter: value => Number.isFinite(Date.parse(value)) ? curveDate.format(new Date(value)) : "—" },
-      axisTick: { show: false }, axisLine: { onZero: false, lineStyle: { color: "rgba(142,139,130,.45)" } },
-    },
-    yAxis: {
-      type: "value", splitNumber: 4,
-      axisLabel: { color: "#8e8b82", fontSize: 10, formatter: value => unit==='SOL' ? number(value,3) : curveAmount.format(value) },
-      splitLine: { lineStyle: { color: "rgba(142,139,130,.18)" } },
-    },
-    series: [{ type: "line", name: "Realized P&L", smooth: false, showSymbol: false,
-      lineStyle: { color: "#cc785c", width: 2.5 }, areaStyle: { color: "rgba(204,120,92,.12)" },
-      data: rows.map(row => numeric(row[unit==='SOL'?'cumulative_pnl_sol':'cumulative_pnl_usd'])),
-    }],
-  }), [rows,unit]);
+  const points = useMemo(() => rows.map(row => ({
+    date: text(find(row, "date", "timestamp", "closed_at")),
+    value: numeric(row[unit === 'SOL' ? 'cumulative_pnl_sol' : 'cumulative_pnl_usd']),
+  })), [rows, unit]);
   return <div className="page performance-page">
     <PageHeader eyebrow="Closed trades" title="Performance" actions={selector} intro={`Realized P&L and win rate based on ${unit} settlements. Times are shown in WIB.`} />
     {!ready || query.isLoading ? <LoadingState /> : query.isError ? <ErrorState error={query.error} retry={() => query.refetch()} /> : <>
@@ -286,9 +266,7 @@ export function PerformancePage() {
         <Metric label="Closed trades" value={number(find(summary, "total"), 0)} />
         <Metric label="Snapshot coverage" value={pct(find(summary, "snapshot_coverage_pct"))} />
       </div>
-      <Panel title="Cumulative P&L" kicker={`All time · ${unit} · WIB (UTC+7)`}>
-        {rows.length ? <Chart option={option} ariaLabel="Cumulative realized return chart" /> : <EmptyState title="No performance series yet" />}
-      </Panel>
+      <CumulativePnl points={points} unit={unit} emptyTitle="No performance series yet" />
       <PerformanceCalendar unit={unit} />
       <div className="split">
         <Panel title="Outcome distribution" kicker="Quality"><dl className="definition-list">{Object.entries(asRecord(find(summary, "outcomes", "distribution"))).sort((a, b) => Number(b[1]) - Number(a[1])).map(([code, count]) => <div key={code}><dt>{humanizeCode(code)}</dt><dd>{number(count, 0)}</dd></div>)}</dl></Panel>

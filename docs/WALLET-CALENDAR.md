@@ -4,6 +4,18 @@ Open `/wallet-calendar` to see the last verified native SOL balance, its
 capture time and daily changes. Unconverted tokens and locked rent are not
 included. Recorded transfers since the last capture are shown separately.
 
+The all-time **Cumulative P&L** chart starts at zero on the baseline report
+and sums the same transfer-adjusted SOL changes as **Total profit**. It plots
+only verified captures for the active wallet, by WIB report date. Switching
+calendar months does not reset the curve. If an adjusted change is unavailable,
+the chart waits for complete data rather than counting raw transfers as P&L.
+
+**Month net** follows the month selected with the arrows. **Week net** uses
+Monday–Sunday rows, limited to report dates in that month. Both totals use
+transfer-adjusted changes in lamports. A week or month with no comparable
+captures shows a dash, while a measured zero is shown as 0 SOL. Performance
+uses the same week boundaries for closed-trade P&L in the selected currency.
+
 Meridian captures once when the last position closes, including during an entry
 blackout. An empty wallet with no baseline gets its first capture on startup.
 Normal position scans and tracked close times identify the next cycle. A saved

@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, asRecord, asRows, dateTime, humanizeCode, number, numeric, text, type RecordValue } from "./api";
 import { Coverage, money, returnPct, type Currency } from './ReportingCurrency';
 import { EmptyState, ErrorState, LoadingState, Panel } from "./components";
 import { DownloadPnlCard, cardNumber } from "./PnlCard";
-import { CalendarSwitch, MonthNavigation, type CalendarView } from "./CalendarControls";
+import { CalendarHead, CalendarSwitch, calendarWeeks, MonthNavigation, WeekNet, type CalendarView } from "./CalendarControls";
 
 /**
  * v2.6.2: per-day realized P&L on the operator's local calendar.
@@ -14,7 +14,6 @@ import { CalendarSwitch, MonthNavigation, type CalendarView } from "./CalendarCo
  * the previous UTC day. The grid below only lays out the month; it never
  * re-derives a date from an instant.
  */
-const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
 const MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December"] as const;
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -63,6 +62,15 @@ export function PerformanceCalendar({unit}:{unit:Currency}) {
     return map;
   }, [result.days]);
   const { blanks, days } = useMemo(() => monthCells(month), [month]);
+  const weeks = calendarWeeks(days, blanks).map(dates => {
+    const reports = dates.map(date => byDate.get(date)).filter(day => day !== undefined);
+    const values = reports.map(day => numeric(day[key])).filter(Number.isFinite);
+    const partial = reports.some(day => Number(day.missing) > 0) || values.length !== reports.length;
+    const value = values.length ? values.reduce((a, b) => a + b, 0) : null;
+    const net = <WeekNet first={dates[0]} last={dates[dates.length - 1]} value={value} partial={partial}
+      format={n => `${n > 0 ? '+' : ''}${money(n, unit, true)}${unit === 'SOL' ? ' SOL' : ''}`} list={view === 'list'} />;
+    return { dates, net, hasReports: reports.length > 0 };
+  });
   const totals = asRecord(result.totals);
   const selectedDay = selected ? byDate.get(selected) : undefined;
   const thisMonth = currentWibMonth();
@@ -84,9 +92,9 @@ export function PerformanceCalendar({unit}:{unit:Currency}) {
           </dl>
           {view === "calendar" ? <>
           <div className="calendar-grid" role="grid" aria-label={`Daily realized P&L for ${monthLabel(month)} in ${text(result.timezone)}`}>
-            {WEEKDAYS.map((day) => <div key={day} className="calendar-weekday" role="columnheader">{day}</div>)}
-            {Array.from({ length: blanks }, (_, i) => <div key={`blank-${i}`} className="calendar-blank" aria-hidden="true" />)}
-            {days.map((date) => {
+            <CalendarHead blanks={blanks} />
+            {weeks.map(({ dates, net }) => <Fragment key={dates[0]}>
+            {dates.map((date) => {
               const day = byDate.get(date);
               const value = numeric(day?.[key]);
               const dayOfMonth = Number(date.slice(-2));
@@ -107,6 +115,8 @@ export function PerformanceCalendar({unit}:{unit:Currency}) {
                 <span className="calendar-count">{number(day.trades, 0)} {Number(day.trades) === 1 ? "close" : "closes"}</span>
               </button>;
             })}
+            {net}
+            </Fragment>)}
           </div>
           {byDate.size > 0 && <p className="pnl-hint" aria-live="polite">
             {selected && selectedDay
@@ -115,7 +125,9 @@ export function PerformanceCalendar({unit}:{unit:Currency}) {
           </p>}
           {selected && <CalendarDayDetail unit={unit} date={selected} onClose={() => setSelected(null)} />}
           </> : <div className="pnl-day-list">
-            {days.slice().reverse().map(date => {
+            {weeks.slice().reverse().map(({ dates, net, hasReports }) => hasReports && <Fragment key={dates[0]}>
+            {net}
+            {dates.slice().reverse().map(date => {
               const day = byDate.get(date);
               if (!day) return null;
               return <div key={date}>
@@ -128,6 +140,7 @@ export function PerformanceCalendar({unit}:{unit:Currency}) {
                 {selected === date && <CalendarDayDetail unit={unit} date={date} onClose={() => setSelected(null)} />}
               </div>;
             })}
+            </Fragment>)}
           </div>}
           {!byDate.size && <EmptyState title="No closes in this month" detail="Pick another month, or check back after the next close." />}
         </>}
